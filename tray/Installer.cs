@@ -25,13 +25,42 @@ internal static class Installer
             return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant();
     }
 
-    private static void Stage(Stream source, string path)
+    internal static void WriteNew(string path, Action<Stream> writeAndVerify)
+    {
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".part";
+        var stream = File.Open(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            using (stream)
+                writeAndVerify(stream);
+            File.Move(temp, path);
+        }
+        catch
+        {
+            if (File.Exists(temp))
+                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(temp,
+                    Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                    Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+            throw;
+        }
+    }
+
+    private static void VerifyStage(Stream source, Stream target)
+    {
+        if (source.Length != target.Length || Hash(source) != Hash(target))
+            throw new IOException("本机安装文件校验失败。");
+    }
+
+    internal static void Stage(Stream source, string path)
     {
         if (!File.Exists(path))
-            using (var target = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            WriteNew(path, target =>
+            {
                 source.CopyTo(target);
+                VerifyStage(source, target);
+            });
         using (var check = File.OpenRead(path))
-            if (Hash(source) != Hash(check)) throw new IOException("本机安装文件校验失败。");
+            VerifyStage(source, check);
     }
 
     internal static string Apply(string root, string home, string attach, bool upgrade)

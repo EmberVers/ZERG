@@ -101,25 +101,11 @@ internal static class Releases
         if (!File.Exists(path))
         {
             directory.Create();
-            string temp = path + "." + Guid.NewGuid().ToString("N") + ".part";
-            var stream = File.Open(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
-            try
+            Installer.WriteNew(path, stream =>
             {
-                using (stream)
-                {
-                    Fetch("https://github.com/" + Repo + "/releases/download/" + tag + "/" + Setup, stream, asset.size);
-                    Verify(stream, asset);
-                }
-                File.Move(temp, path);
-            }
-            catch
-            {
-                if (File.Exists(temp))
-                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(temp,
-                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-                throw;
-            }
+                Fetch("https://github.com/" + Repo + "/releases/download/" + tag + "/" + Setup, stream, asset.size);
+                Verify(stream, asset);
+            });
         }
 
         FileStream file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -230,7 +216,7 @@ internal static class Releases
             }
             if (process.ExitCode == Program.ConfigConflict)
                 throw new UpdateError("已保留原设置，请检查 Codex 的 config.toml 文件路径和 ZERG 配置段");
-            if (process.ExitCode != 0) throw new UpdateError("更新未完成，可手动运行新版安装包查看原因");
+            if (process.ExitCode != 0) throw new UpdateError("更新未完成，请再点一次“检查更新”。若仍失败，可手动运行新版安装包查看原因。");
         }
     }
 }

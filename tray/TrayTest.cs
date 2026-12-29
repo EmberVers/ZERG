@@ -20,6 +20,33 @@ internal static class TrayTest
         throw new Exception("Unexpected success.");
     }
 
+    private sealed class InterruptedStream : MemoryStream
+    {
+        internal readonly IOException Failure = new IOException("Interrupted copy");
+
+        internal InterruptedStream(byte[] data) : base(data) { }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (Position != 0) throw Failure;
+            return base.Read(buffer, offset, Math.Min(1, count));
+        }
+    }
+
+    private static void StageRecovery(string dir)
+    {
+        var path = Path.Combine(dir, "stage.bin");
+        var data = new byte[] { 1, 2 };
+        var source = new InterruptedStream(data);
+        try { Installer.Stage(source, path); throw new Exception("Expected interrupted copy."); }
+        catch (IOException e) { Require(e == source.Failure); }
+        Require(!Directory.EnumerateFileSystemEntries(dir).Any());
+        Installer.Stage(new MemoryStream(data), path);
+        Require(File.ReadAllBytes(path).SequenceEqual(data));
+        Reject(() => Installer.Stage(new MemoryStream(new byte[] { 1, 3 }), path));
+        Require(File.ReadAllBytes(path).SequenceEqual(data));
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -33,6 +60,7 @@ internal static class TrayTest
     private static void Run(string[] args)
     {
         var dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tray test " + Guid.NewGuid().ToString("N"));
+        StageRecovery(Directory.CreateDirectory(dir).FullName);
         var home = Path.Combine(dir, "Codex 中文");
         var file = Path.Combine(home, "config.toml");
         Directory.CreateDirectory(home);

@@ -13,8 +13,14 @@ internal static class Installer
     private const string End = "# END ZERG (tray)";
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
 
-    private static string Hash(Stream s)
+    internal static string TrayPath(string root, string version, string digest)
     {
+        return Path.Combine(root, "versions", version + "-" + digest.Substring(0, 16), "ZERG-Tray.exe");
+    }
+
+    internal static string Hash(Stream s)
+    {
+        s.Position = 0;
         using (var sha = SHA256.Create())
             return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant();
     }
@@ -24,7 +30,6 @@ internal static class Installer
         if (!File.Exists(path))
             using (var target = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 source.CopyTo(target);
-        source.Position = 0;
         using (var check = File.OpenRead(path))
             if (Hash(source) != Hash(check)) throw new IOException("本机安装文件校验失败。");
     }
@@ -36,16 +41,16 @@ internal static class Installer
         string config = Path.Combine(home, "config.toml");
         string self = Assembly.GetExecutingAssembly().Location;
         if (attach != null && !File.Exists(attach)) throw new IOException("未找到开发版发布程序。");
-        if (upgrade && !File.Exists(config)) throw new IOException("原有 Codex 配置已移动。");
-        string directory;
+        if (upgrade && !File.Exists(config)) throw new InvalidDataException("原有 Codex 配置已移动。");
+        string tray;
         using (var app = File.OpenRead(self))
         {
-            directory = Path.Combine(root, "versions", Program.Version + "-" + Hash(app).Substring(0, 16));
-            Directory.CreateDirectory(directory);
+            tray = TrayPath(root, Program.Version, Hash(app));
+            Directory.CreateDirectory(Path.GetDirectoryName(tray));
             app.Position = 0;
-            Stage(app, Path.Combine(directory, "ZERG-Tray.exe"));
+            Stage(app, tray);
         }
-        string binary = Path.Combine(directory, "zerg.exe");
+        string binary = Path.Combine(Path.GetDirectoryName(tray), "zerg.exe");
         using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("zerg.exe"))
             Stage(input, binary);
         string dev = attach ?? (File.Exists(marker) ? File.ReadAllText(marker, Utf8) : null);
@@ -65,7 +70,7 @@ internal static class Installer
             }
             else File.WriteAllText(marker, Path.GetFullPath(attach), Utf8);
         }
-        return Path.Combine(directory, "ZERG-Tray.exe");
+        return tray;
     }
 
     // Edit our own block only. Refuse unrelated ZERG registrations.
@@ -75,7 +80,7 @@ internal static class Installer
         Directory.CreateDirectory(home);
         bool exists = File.Exists(config);
         if (exists && (File.GetAttributes(config) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("配置文件为链接，请在实际的 Codex 目录安装。");
+            throw new InvalidDataException("配置文件为链接，请在实际的 Codex 目录安装。");
         string before = exists ? Utf8.GetString(File.ReadAllBytes(config)) : "";
         string nl = before.Contains("\r\n") ? "\r\n" : "\n";
         string block = string.Join(nl, new[] { Begin, "[mcp_servers.zerg]",
@@ -89,17 +94,17 @@ internal static class Installer
         if (pos == -1 && end == -1)
         {
             if (upgrade || Regex.IsMatch(before, @"(?im)^\s*\[?\s*[""']?mcp_servers[""']?\s*\.\s*[""']?zerg\b"))
-                throw new IOException("发现已有的 ZERG 配置或安装标记缺失，已保留原设置。");
+                throw new InvalidDataException("发现已有的 ZERG 配置或安装标记缺失，已保留原设置。");
             after = before + (before.Length > 0 && !before.EndsWith("\n") ? nl : "") + block + nl;
         }
         else
         {
             if (pos < 0 || end <= pos || pos != before.LastIndexOf(Begin, StringComparison.Ordinal)
-                || end != before.LastIndexOf(End, StringComparison.Ordinal)) throw new IOException("ZERG 配置段不完整。");
+                || end != before.LastIndexOf(End, StringComparison.Ordinal)) throw new InvalidDataException("ZERG 配置段不完整。");
             string prior = before.Substring(pos, end + End.Length - pos);
             var cmd = new Regex("(?m)^command = \"([^\"\\r\\n]+)\"(?=\\r?$)");
             if (cmd.Matches(prior).Count != 1 || !prior.Contains("[mcp_servers.zerg]"))
-                throw new IOException("ZERG 路径被手动修改，已保留原设置。");
+                throw new InvalidDataException("ZERG 路径被手动修改，已保留原设置。");
             string oldPath = cmd.Match(prior).Groups[1].Value;
             Version installed;
             string parent = Path.GetFileName(Path.GetDirectoryName(oldPath));

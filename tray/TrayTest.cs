@@ -1,11 +1,13 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
 
 internal static class TrayTest
 {
+    private const string Setup = "ZERG-Setup.exe";
+
     private static void Require(bool valid)
     {
         if (!valid) throw new Exception("Tray test assertion failed.");
@@ -48,34 +50,64 @@ internal static class TrayTest
         Installer.Apply(dir, home, null, true);
         Require(File.ReadAllText(file) == config);
         var other = Path.Combine(home, "other.toml");
-        File.WriteAllText(other, "[mcp_servers.zerg]\ncommand='existing'\n");
+        string existing = "[mcp_servers.zerg]\ncommand='existing'\n";
+        File.WriteAllText(other, existing);
         Reject(() => Installer.Register(other, exe, false));
-        Require(File.ReadAllText(other).Contains("existing"));
+        Require(File.ReadAllText(other) == existing);
         string release = "{\"tag_name\":\"v2.1.3\",\"prerelease\":false,\"draft\":false}";
-        Require(Releases.Parse(release,"2.1.2").tag_name == "v2.1.3");
+        var newer = Releases.Parse(release,"2.1.2");
+        Require(newer.tag_name == "v2.1.3");
         Require(Releases.Parse(release,"2.1.3") == null);
         Reject(() => Releases.Parse(release, "2.1.4"));
-        Reject(() => Releases.Parse(release.Replace("false","true"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace("prerelease\":false","prerelease\":true"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace("draft\":false","draft\":true"), "2.1.2"));
         Reject(() => Releases.Parse(release.Replace("v2.1.3","v2.1.3 extra"),"2.1.2"));
-        var asset = new Releases.Asset { size = 3, digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
+        var asset = new Releases.Asset { name = Setup, size = 3, digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
         Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("abc")),asset);
         Reject(() => Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("abd")),asset));
         Reject(() => Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("ab")),asset));
-        Console.WriteLine("PASS fresh install, upgrade, config preservation, release versions and digest");
+        var download = Directory.CreateDirectory(Path.Combine(dir, "download")).FullName;
+        Reject(() => Releases.Download(newer, download).Dispose());
+        newer.assets = new[] { asset, asset };
+        Reject(() => Releases.Download(newer, download).Dispose());
+        newer.assets = new[] { asset };
+        asset.size = 0;
+        Reject(() => Releases.Download(newer, download).Dispose());
+        asset.size = 3;
+        asset.digest = "sha256:bad";
+        Reject(() => Releases.Download(newer, download).Dispose());
+        Require(!Directory.EnumerateFileSystemEntries(download).Any());
+        Console.WriteLine("PASS fresh install, upgrade, config preservation, release versions, assets and digest");
         Console.WriteLine(file);
-        if (args.Length == 1 && args[0] == "--online")
+        if (args.Length == 1 && args[0] == "--online") Online(download);
+    }
+
+    private static void Online(string directory)
+    {
+        var release = Releases.Parse(Releases.FetchLatest(), "0.0.0");
+        var asset = release.assets.Single(a => a != null && a.name == Setup);
+        string path = Installer.TrayPath(directory, release.tag_name.Substring(1), asset.digest.Substring(7));
+        using (var file = Releases.Download(release, directory))
         {
-            var result = Releases.Update(false);
-            Console.WriteLine(result);
-            Require(result.Contains("已是最新版"));
-            using (Tray tray = new Tray(true))
+            Require(file.Name == path && file.CanRead && !file.CanWrite);
+            Require(asset.size > 0 && file.Length == asset.size);
+            file.Position = 0;
+            using (var sha = SHA256.Create())
+                Require("sha256:" + BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant() == asset.digest);
+            try
             {
-                tray.Check();
-                var until = DateTime.UtcNow.AddSeconds(45);
-                while(tray.Busy && DateTime.UtcNow<until) Thread.Sleep(50);
-                Require(!tray.Busy && !Releases.Upgraded);
+                File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite).Dispose();
+                throw new Exception("Downloaded setup is not locked.");
             }
-            Console.WriteLine("PASS private release and menu action");
+            catch (IOException e) { if (e.HResult != unchecked((int)0x80070020)) throw; }
         }
+        using (var again = Releases.Download(release, directory)) Require(again.Name == path);
+        string occupied = Path.Combine(directory, "occupied");
+        string target = Installer.TrayPath(occupied, release.tag_name.Substring(1), asset.digest.Substring(7));
+        Directory.CreateDirectory(Path.GetDirectoryName(target));
+        File.WriteAllText(target, "keep");
+        Reject(() => Releases.Download(release, occupied).Dispose());
+        Require(File.ReadAllText(target) == "keep" && !Releases.Upgraded);
+        Console.WriteLine("PASS public release " + release.tag_name + ", size, SHA-256, read lock and file preservation");
     }
 }

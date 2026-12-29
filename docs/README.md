@@ -6,7 +6,7 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 
 **[下载最新版 ZERG-Setup.exe](https://github.com/EmberVers/ZERG/releases/latest/download/ZERG-Setup.exe)** · [查看版本说明和 SHA-256](https://github.com/EmberVers/ZERG/releases/latest)
 
-下载和安装无需 GitHub 账号或 GitHub CLI。0.14.0 的安装包尚未签名。
+下载、安装和托盘更新都无需 GitHub 账号或 GitHub CLI。Windows 安装包尚未签名。
 
 1. 先准备好 Codex。并行派工还需要已登录、可从命令行运行的 Codex CLI。按任务需要安装 Python、PowerShell 7 或 Node.js。
 2. 双击安装包并确认。程序安装到当前用户的 `%LOCALAPPDATA%\ZERG`，在 Codex 的 `config.toml` 注册 ZERG MCP，启用本机执行、派工和项目内写入。更新已有配置时会保存备份。若检测到手工配置的同名服务，安装会停止。各机单独管理 Hook、信任和工作约定。
@@ -14,9 +14,11 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 
 ## 更新
 
-可以随时从上方链接手动下载新版安装包。也可以右键 Windows 通知区域的绿色 Z，选择「检查更新」。**0.14.0 的托盘更新需要已登录的 [GitHub CLI](https://cli.github.com/)**，请将它安装到 Program Files 并登录 github.com。
+右键 Windows 通知区域的绿色 **Z**，选择 **检查更新**。有新版本时托盘会从公开的 GitHub Release 下载、校验并安装新版。托盘只在点击时联网，不会关闭 Codex。旧连接可以等工作结束后重启 Codex 再刷新。
 
-托盘仅在点击时查询正式版。发现新版后会下载、核对大小及 GitHub 提供的 SHA-256 并安装。「登录时启动」默认关闭。退出托盘后可在开始菜单重新打开 ZERG。
+如果你装的是 **0.14.0**，请先从上方链接手动覆盖安装一次。自 0.14.1 起，托盘可以直接访问公开版本。网络受限时仍可手动下载安装。
+
+「登录时启动」默认关闭。退出托盘后可在开始菜单重新打开 ZERG。
 
 ## 日常用法
 
@@ -33,4 +35,4 @@ cargo test --release --locked
 pwsh -NoProfile -File tray/Build.ps1 -Test
 ```
 
-默认输出在仓库上一级的 `Local\package\ZERG-Setup.exe`。可用 `-Output` 指定其他目录。此仓库只包含编译和测试所需的内核、托盘与安装程序，没有开发机的运行记录和个人配置。
+默认输出在仓库上一级的 `Local\package\ZERG-Setup.exe`。可用 `-Output` 指定其他目录。测试默认离线运行。如需验证真实公开下载，可在输出目录运行 `./TrayTest.exe --online`。该检查只将最新正式版下载到测试目录并校验，不启动安装包。

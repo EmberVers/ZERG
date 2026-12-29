@@ -1,0 +1,4 @@
+/target/
+*.db*
+*.pyc
+__pycache__/

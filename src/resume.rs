@@ -1,0 +1,159 @@
+use crate::{Context, jobs, journal, store};
+use anyhow::Result;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+pub fn snapshot(ctx: &Context) -> Result<Value> {
+    let mut snapshot = journal::resume(ctx)?;
+    // The role is current session state, never inferred from journal entries.
+    snapshot["role"] = json!(crate::role::name(ctx)?);
+    let mut recent = Vec::new();
+    for id in store::list(ctx).unwrap_or_default().into_iter().take(3) {
+        recent.push(match jobs::read(ctx, &id) {
+            Ok(run) => progress(&id, &run.status, &run.tasks),
+            Err(_) => progress(&id, "unavailable", &[]),
+        });
+    }
+    snapshot["recent_runs"] = Value::Array(recent);
+    // A malformed or busy team journal must not prevent ordinary session recovery.
+    if let Ok(teams) = crate::team::recent(ctx)
+        && !teams.is_empty()
+    {
+        snapshot["recent_teams"] = Value::Array(teams);
+    }
+    Ok(snapshot)
+}
+
+// Only IDs and bounded counters cross the hook boundary. Never paste a stored
+// assignment, correction, issue ticket or delivery into a resumed supervisor.
+pub fn team_hint(snapshot: &Value) -> Option<Value> {
+    let row = snapshot["recent_teams"]
+        .as_array()?
+        .iter()
+        .find(|row| !matches!(row["status"].as_str(), Some("accepted" | "cancelled")))?;
+    let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
+    let total = row["total"].as_u64().filter(|n| (1..=8).contains(n))?;
+    let delivered = row["completed"].as_u64().filter(|n| *n <= total)?;
+    Some(json!({
+        "run_id": id.to_string(), "delivered": delivered, "total": total,
+        "ready_to_build": delivered == total && row["ready_to_build"].as_bool().unwrap_or(false)
+    }))
+}
+
+fn progress(id: &str, status: &str, tasks: &[jobs::Work]) -> Value {
+    let tasks: Vec<_> = tasks
+        .iter()
+        .map(|task| json!({"id": task.id, "status": task.status, "attempt": task.attempt}))
+        .collect();
+    json!({"run_id": id, "status": status, "tasks": tasks})
+}
+
+pub fn compact(snapshot: &Value) -> Value {
+    let Some(runs) = snapshot["recent_runs"].as_array() else {
+        return json!([]);
+    };
+    let mut recent = Vec::new();
+    for run in runs
+        .iter()
+        .filter(|r| !matches!(r["status"].as_str(), Some("passed" | "cancelled")))
+        .take(2)
+    {
+        // Only canonical UUIDs and known states may reach the hook context.
+        let Some(id) = run["run_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            continue;
+        };
+        let status = run["status"]
+            .as_str()
+            .filter(|s| matches!(*s, "queued" | "running" | "failed" | "uncertain"))
+            .unwrap_or("unavailable");
+        let tasks = run["tasks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let completed = tasks
+            .iter()
+            .filter(|task| task["status"] == "passed")
+            .count();
+        recent.push(json!({
+            "run_id": id.to_string(), "status": status,
+            "completed": completed, "total": tasks.len()
+        }));
+    }
+    Value::Array(recent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "12345678-1234-4321-8765-123456789abc";
+
+    #[test]
+    fn team_hint_is_bounded_and_does_not_copy_private_fields() {
+        let mut s = json!({"recent_teams":[{"run_id":ID, "total":5, "completed":4,
+            "ready_to_build":true, "evidence":"private","ticket":"private","status":"private"}]});
+        assert_eq!(
+            team_hint(&s),
+            Some(json!({"run_id":ID,"delivered":4,"total":5,"ready_to_build":false}))
+        );
+        s["recent_teams"][0]["completed"] = json!(6);
+        assert!(team_hint(&s).is_none());
+        s["recent_teams"][0]["total"] = json!(6);
+        s["recent_teams"][0]["run_id"] = json!("not a team ID");
+        assert!(team_hint(&s).is_none());
+    }
+
+    #[test]
+    fn progress_exposes_only_task_metadata() {
+        let task = jobs::Work {
+            id: "p8".into(),
+            status: "running".into(),
+            attempt: 2,
+            text: "private result".into(),
+            thread_id: "private thread".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            progress(ID, "uncertain", &[task]),
+            json!({"run_id": ID, "status": "uncertain", "tasks": [
+                {"id": "p8", "status": "running", "attempt": 2}
+            ]})
+        );
+    }
+
+    #[test]
+    fn hook_limits_runs_and_counts_passed_tasks() {
+        let other = "aaaaaaaa-1234-4321-8765-123456789abc";
+        let snapshot = json!({"latest_task": "private prompt", "recent_runs": [
+            progress(ID,"passed",&[]),
+            progress(other,"cancelled",&[]),
+            {"run_id": ID, "status": "uncertain", "tasks": [
+                {"id": "private id", "status": "passed", "text": "private result"},
+                {"status": "running"}, {"status": "failed"}
+            ]},
+            progress(other, "unavailable", &[]),
+            progress(ID, "queued", &[])
+        ]});
+        assert_eq!(
+            compact(&snapshot),
+            json!([
+                {"run_id": ID, "status": "uncertain", "completed": 1, "total": 3},
+                {"run_id": other, "status": "unavailable", "completed": 0, "total": 0}
+            ])
+        );
+    }
+
+    #[test]
+    fn hook_never_echoes_arbitrary_strings() {
+        assert_eq!(compact(&json!({})), json!([]));
+        let text = "private\n".repeat(1024);
+        let snapshot = json!({"recent_runs": [
+            progress(&text, "running", &[]),
+            progress(ID, &text, &[])
+        ]});
+        assert_eq!(
+            compact(&snapshot),
+            json!([{"run_id": ID, "status": "unavailable", "completed": 0, "total": 0}])
+        );
+    }
+}

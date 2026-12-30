@@ -27,7 +27,9 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 - 小任务直接做。长日志用 `zerg_execute` 在本机筛选，需要重复查阅时用 `zerg_index` 和 `zerg_search`。
 - 从同一份日志复制相邻几行，用 `zerg_search` 查原文（最多 512 个 UTF-8 字节）。保留行间的空格和换行格式。跨分块也可以查到原文和行号，已有索引无需重建。
 - 普通会话用 `zerg_run` 的 `auto` 模式提交独立任务。没有并行空间时交回当前会话。显式使用 `swarm` 可要求派工。强度默认 `medium`。写入须先获授权并指定各自独占的文件，资源声明用于协调，进程按宿主权限运行。
-- 只有受用户任命的总管才使用 `zerg_role` 任职。总管派工指定 `mode=swarm`、`topology=forks` 或 `foremen`，并填写 `delivery=research` 或 `implementation`。临时 Fork 交付后，确认 `watch` 返回 `stopped` 和 `ready_to_build`，复用随附回执，缺少时再取 `receipt`。核验证据或统一构建通过后方可 `accept`。
+- 只有受用户任命的总管才使用 `zerg_role` 任职。总管派工指定 `mode=swarm`，选择临时 Fork（`topology=forks`）或侧栏会话（`topology=foremen`），并填写 `delivery=research` 或 `implementation`。
+- 总管用 `zerg_team` 的 `watch` 默认等齐交付（`until=ready`）。侧栏的 `watch` 和 `receipt` 都要用 `bindings` 列全已派任务与会话的对应关系（`task`、`thread_id`）。两种方式都要确认 `ready_to_build=true`，Fork 还须确认 `stopped=true`。核验通过时，默认的 `watch` 会附上文件清单 `files` 和交付证明 `proof`。若缺少 `proof`，显式调用 `receipt` 获取。
+- 确认全员停笔后，总管核对调研证据，或对实现统一构建并验收。通过后用 `accept` 提交验收证据 `evidence` 和本次 `proof`。返工或交付文件变更后，旧证明失效，须重新获取回执并验收。
 
 ## 从源码构建
 

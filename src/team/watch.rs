@@ -51,10 +51,9 @@ pub(super) fn get(
         if let Some(mut reply) = watch.observe(&team, Instant::now() >= deadline)? {
             // Reuse the same owner, snapshot and file checks as an explicit receipt.
             // Incomplete evidence must not turn an ordinary watch into a lost reply.
-            if team.fork.is_some()
-                && matches!(watch.until, Until::Ready)
+            if matches!(watch.until, Until::Ready)
                 && reply["ready_to_build"] == true
-                && reply["stopped"] == true
+                && (team.fork.is_none() || reply["stopped"] == true)
                 && let Ok(mut receipt) = super::receipt::get(ctx, &team, bindings)
             {
                 reply["proof"] = receipt["proof"].take();

@@ -203,6 +203,61 @@ fn mixed_plan_keeps_implementation_in_view_and_legacy_acceptance() -> Result<()>
 }
 
 #[test]
+fn sidebar_ready_watch_reuses_receipt_only_for_current_revision() -> Result<()> {
+    let home = std::env::temp_dir()
+        .join("zerg-team-tests")
+        .join(Uuid::new_v4().to_string());
+    let ctx = Context::new(
+        env!("CARGO_MANIFEST_DIR").as_ref(),
+        Some("owner".into()),
+        Some(home),
+    )?;
+    let mut team = plan(json!([{"id":"a","prompt":"review"}]))?;
+    start(&mut team, "a")?;
+    report(&mut team, "a", 1, false)?;
+    let saved = ledger::create(&ctx, team)?;
+    let run_id = saved.run_id.clone();
+    let bindings = json!([{"task":"a","thread_id":"thread-a"}]);
+    let watch = json!({"action":"watch","run_id":run_id,"bindings":bindings});
+    let ready = call(&ctx, watch.clone())?;
+    let receipt = call(
+        &ctx,
+        json!({"action":"receipt","run_id":run_id,"bindings":bindings}),
+    )?;
+    assert_eq!(ready["reason"], "ready");
+    assert_eq!(ready["proof"], receipt["proof"]);
+    assert_eq!(ready["files"], json!([]));
+
+    ledger::update(&ctx, &run_id, |team| {
+        revise_a(team)?;
+        act(team, "thread-a", json!({"action":"claim","task":"a"}))?;
+        report(team, "a", 2, false)
+    })?;
+    // Simulate a revision committed between observing delivery and checking the receipt.
+    let mapping: Vec<Binding> = serde_json::from_value(bindings)?;
+    let stale = watch::get(&ctx, saved, &mapping, watch::Until::default(), 0, None)?;
+    assert_eq!(stale["reason"], "ready");
+    assert_eq!(stale["tasks"], ready["tasks"]);
+    assert!(stale.get("proof").is_none() && stale.get("files").is_none());
+
+    let accept = |proof: &Value| {
+        call(
+            &ctx,
+            json!({"action":"accept","run_id":run_id,"evidence":"checked","proof":proof}),
+        )
+    };
+    assert!(
+        accept(&ready["proof"])
+            .unwrap_err()
+            .to_string()
+            .contains("已变更")
+    );
+    let fresh = call(&ctx, watch)?;
+    assert_eq!(accept(&fresh["proof"])?["status"], "accepted");
+    Ok(())
+}
+
+#[test]
 fn replay_and_unrelated_revision_preserve_managed_writes() -> Result<()> {
     let home = std::env::temp_dir()
         .join("zerg-team-tests")

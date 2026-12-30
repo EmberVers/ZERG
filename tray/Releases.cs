@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -9,8 +8,10 @@ using System.Web.Script.Serialization;
 
 internal static class Releases
 {
-    private const string Repo = "EmberVers/ZERG";
+    private const string ReleaseRoot = "https://github.com/EmberVers/ZERG/releases/";
+    internal const string Latest = ReleaseRoot + "latest/download/ZERG-Update.json";
     private const string Setup = "ZERG-Setup.exe";
+    private const int MaxManifest = 64 * 1024;
     private const long MaxSetup = 256 * 1024 * 1024;
     private const string InvalidPackage = "安装包缺失或校验失败，请稍后重试";
 
@@ -61,6 +62,7 @@ internal static class Releases
         Release release = new JavaScriptSerializer().Deserialize<Release>(json);
         int order = StableVersion(release).CompareTo(new Version(current));
         if (order < 0) throw new UpdateError("拒绝降级到 " + release.tag_name);
+        Package(release);
         return order == 0 ? null : release;
     }
 
@@ -79,23 +81,41 @@ internal static class Releases
     {
         using (var json = new MemoryStream())
         {
-            Fetch("https://api.github.com/repos/" + Repo + "/releases/latest", json, null);
-            return Encoding.UTF8.GetString(json.GetBuffer(), 0, (int)json.Length);
+            Fetch(Latest, json, null);
+            return DecodeManifest(json.ToArray());
         }
+    }
+
+    internal static string DecodeManifest(byte[] bytes)
+    {
+        if (bytes.Length == 0 || bytes.Length > MaxManifest) throw new UpdateError(InvalidPackage);
+        string json = new UTF8Encoding(false, true).GetString(bytes);
+        return json[0] == '\uFEFF' ? json.Substring(1) : json;
+    }
+
+    private static Asset Package(Release release)
+    {
+        if (release.assets == null || release.assets.Length != 1) throw new UpdateError(InvalidPackage);
+        Asset asset = release.assets[0];
+        if (asset == null || asset.name != Setup || asset.size <= 0 || asset.size > MaxSetup ||
+            !Regex.IsMatch(asset.digest ?? "", @"\Asha256:[0-9a-f]{64}\z"))
+            throw new UpdateError(InvalidPackage);
+        return asset;
+    }
+
+    internal static string SetupUrl(Release release)
+    {
+        return ReleaseRoot + "download/v" + StableVersion(release) + "/" + Setup;
     }
 
     internal static FileStream Download(Release release, string root)
     {
-        string tag = "v" + StableVersion(release);
-        var matches = (release.assets ?? new Asset[0]).Where(a => a != null && a.name == Setup).Take(2).ToArray();
-        if (matches.Length != 1) throw new UpdateError(InvalidPackage);
-        Asset asset = matches[0];
-        if (asset.size <= 0 || asset.size > MaxSetup || !Regex.IsMatch(asset.digest ?? "", @"\Asha256:[0-9a-f]{64}\z"))
-            throw new UpdateError(InvalidPackage);
+        string url = SetupUrl(release);
+        Asset asset = Package(release);
 
         // The installer and tray are the same executable. A completed download is
         // already in its final version folder; activation is still up to --upgrade.
-        string path = Installer.TrayPath(root, tag.Substring(1), asset.digest.Substring(7));
+        string path = Installer.TrayPath(root, release.tag_name.Substring(1), asset.digest.Substring(7));
         var directory = new DirectoryInfo(Path.GetDirectoryName(path));
         CheckDirectory(directory);
         if (!File.Exists(path))
@@ -103,7 +123,7 @@ internal static class Releases
             directory.Create();
             Installer.WriteNew(path, stream =>
             {
-                Fetch("https://github.com/" + Repo + "/releases/download/" + tag + "/" + Setup, stream, asset.size);
+                Fetch(url, stream, asset.size);
                 Verify(stream, asset);
             });
         }
@@ -139,19 +159,22 @@ internal static class Releases
                 throw new UpdateError("拒绝使用链接目录");
     }
 
+    internal static bool Trusted(Uri uri)
+    {
+        return uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
+            (uri.Host == "github.com" || uri.Host == "release-assets.githubusercontent.com" ||
+             uri.Host == "objects.githubusercontent.com" || uri.Host == "github-releases.githubusercontent.com");
+    }
+
     private static void Fetch(string url, Stream output, long? size)
     {
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         var uri = new Uri(url);
         var timer = Stopwatch.StartNew();
-        long limit = size ?? 2 * 1024 * 1024;
+        long limit = size ?? MaxManifest;
         for (int hop = 0; hop <= 5; hop++)
         {
-            if (uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
-                (size.HasValue ? uri.Host != "github.com" && uri.Host != "release-assets.githubusercontent.com" &&
-                    uri.Host != "objects.githubusercontent.com" && uri.Host != "github-releases.githubusercontent.com"
-                    : uri.Host != "api.github.com"))
-                break;
+            if (!Trusted(uri)) break;
             using (var response = Request(uri))
             {
                 int code = (int)response.StatusCode;

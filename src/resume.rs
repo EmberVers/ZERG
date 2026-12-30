@@ -24,7 +24,7 @@ pub fn snapshot(ctx: &Context) -> Result<Value> {
     Ok(snapshot)
 }
 
-// Only IDs and bounded counters cross the hook boundary. Never paste a stored
+// Only IDs, bounded counters and a review flag cross the hook boundary. Never paste a stored
 // assignment, correction, issue ticket or delivery into a resumed supervisor.
 pub fn team_hint(snapshot: &Value) -> Option<Value> {
     let row = snapshot["recent_teams"]
@@ -34,9 +34,12 @@ pub fn team_hint(snapshot: &Value) -> Option<Value> {
     let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
     let total = row["total"].as_u64().filter(|n| (1..=8).contains(n))?;
     let delivered = row["completed"].as_u64().filter(|n| *n <= total)?;
+    // A full count alone cannot confirm a controller stop. Reject inconsistent projections.
+    let ready_to_review =
+        row["status"] == "delivered" && delivered == total && row["ready_to_build"] == true;
     Some(json!({
         "run_id": id.to_string(), "delivered": delivered, "total": total,
-        "ready_to_build": delivered == total && row["ready_to_build"].as_bool().unwrap_or(false)
+        "ready_to_review": ready_to_review
     }))
 }
 
@@ -91,15 +94,36 @@ mod tests {
     #[test]
     fn team_hint_is_bounded_and_does_not_copy_private_fields() {
         let mut s = json!({"recent_teams":[{"run_id":ID, "total":5, "completed":4,
-            "ready_to_build":true, "evidence":"private","ticket":"private","status":"private"}]});
+            "ready_to_build":true, "evidence":"private","ticket":"private","status":"delivered"}]});
         assert_eq!(
             team_hint(&s),
-            Some(json!({"run_id":ID,"delivered":4,"total":5,"ready_to_build":false}))
+            Some(json!({"run_id":ID,"delivered":4,"total":5,"ready_to_review":false}))
         );
         s["recent_teams"][0]["completed"] = json!(6);
         assert!(team_hint(&s).is_none());
         s["recent_teams"][0]["total"] = json!(6);
         s["recent_teams"][0]["run_id"] = json!("not a team ID");
+        assert!(team_hint(&s).is_none());
+    }
+
+    #[test]
+    fn team_hint_requires_consistent_delivery_and_skips_closed_teams() {
+        let mut s = json!({"recent_teams":[
+            {"status":"accepted"}, {"status":"cancelled"},
+            {"run_id":ID,"total":1,"completed":1,"status":"delivered","ready_to_build":true}
+        ]});
+        assert_eq!(
+            team_hint(&s),
+            Some(json!({"run_id":ID,"delivered":1,"total":1,"ready_to_review":true}))
+        );
+        s["recent_teams"][2]["ready_to_build"] = json!(false);
+        assert_eq!(team_hint(&s).unwrap()["ready_to_review"], false);
+        s["recent_teams"][2]["ready_to_build"] = json!(true);
+        for status in ["pending", "running", "blocked", "unknown"] {
+            s["recent_teams"][2]["status"] = json!(status);
+            assert_eq!(team_hint(&s).unwrap()["ready_to_review"], false);
+        }
+        s["recent_teams"][2]["status"] = json!("cancelled");
         assert!(team_hint(&s).is_none());
     }
 

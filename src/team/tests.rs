@@ -159,7 +159,7 @@ fn blocked_precedes_dispatch_until_cancelled() -> Result<()> {
 #[test]
 fn blocked_and_stale_reports_cannot_authorize_acceptance() -> Result<()> {
     let mut team = plan(json!([{"id":"a","prompt":"one"}]))?;
-    let accept = json!({"action":"accept","evidence":"build passed"});
+    let accept = json!({"action":"accept","evidence":"reviewed findings"});
     start(&mut team, "a")?;
     report(&mut team, "a", 1, true)?;
     assert!(act(&mut team, "owner", accept.clone()).is_err());
@@ -168,9 +168,11 @@ fn blocked_and_stale_reports_cannot_authorize_acceptance() -> Result<()> {
     assert!(report(&mut team, "a", 1, false).is_err());
     assert_eq!(team.view()["ready_to_build"], false);
     report(&mut team, "a", 2, false)?;
-    assert_eq!(team.view()["ready_to_build"], true);
-    assert_ne!(team.view()["status"], "accepted");
-    assert_actions(&team.view(), "build", &["none"]);
+    let view = act(&mut team, "owner", json!({"action":"status"}))?;
+    assert_eq!(view["status"], "delivered");
+    assert_eq!(view["delivery"], "research");
+    assert_eq!(view["ready_to_build"], true);
+    assert_actions(&view, "review", &["none"]);
     let accepted = act(&mut team, "owner", accept)?;
     assert_eq!(accepted["status"], "accepted");
     assert_eq!(accepted["delivery"], "research");
@@ -191,6 +193,10 @@ fn mixed_plan_keeps_implementation_in_view_and_legacy_acceptance() -> Result<()>
         start(&mut team, task)?;
         report(&mut team, task, 1, false)?;
     }
+    let view = act(&mut team, "owner", json!({"action":"status"}))?;
+    assert_eq!(view["status"], "delivered");
+    assert_eq!(view["ready_to_build"], true);
+    assert_actions(&view, "review", &["none", "none"]);
     let accepted = act(
         &mut team,
         "owner",
@@ -225,6 +231,12 @@ fn sidebar_ready_watch_reuses_receipt_only_for_current_revision() -> Result<()> 
         json!({"action":"receipt","run_id":run_id,"bindings":bindings}),
     )?;
     assert_eq!(ready["reason"], "ready");
+    for response in [&ready, &receipt] {
+        assert_eq!(response["delivery"], "research");
+        assert_eq!(response["status"], "delivered");
+        assert_eq!(response["ready_to_build"], true);
+        assert_actions(response, "review", &["none"]);
+    }
     assert_eq!(ready["proof"], receipt["proof"]);
     assert_eq!(ready["files"], json!([]));
 

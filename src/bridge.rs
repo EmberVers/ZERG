@@ -53,7 +53,10 @@ pub fn register(tools: &mut Vec<Value>) {
     };
     tools.push(tool(
         "zerg_team",
-        "Watch until stopped and ready_to_build. Reuse watch proof or get receipt, verify, then accept(evidence,proof). Bindings only for sidebar. Cancel does not stop writers. Leads claim then report.",
+        "Watch for status=delivered. For next_action=review, confirm all writers stopped and review evidence. \
+         ready_to_build is a legacy delivery flag only. Reuse watch proof or get receipt if missing. \
+         Only after review passes, accept(evidence,proof). Bindings only for sidebar. \
+         Cancel does not stop writers. Leads claim then report.",
         json!({
             "action": {"type":"string", "enum":["status","issue","claim","report","revise","accept","cancel","dispatch","watch","receipt"]},
             "run_id": {"type":"string","minLength":1},
@@ -84,6 +87,15 @@ pub fn invitation(run_id: &str, task: &str, ticket: &str) -> String {
     )
 }
 
+pub(crate) fn verification_rules(writable: bool) -> &'static str {
+    if !writable {
+        return "只读任务不构建、不跑公共测试，直接提交证据。";
+    }
+    "可按需只读自查、预览页面。普通并行模块不编译、不跑公共测试。\
+     只有明确指定的一名执行侧集成负责人，确认其余写者停笔、用户授权和写入范围后，\
+     才可在交验前集中构建并做公共验证。发现问题交回原模块，复验通过后提交版本和产物证据。"
+}
+
 pub fn assignment(intent: &str, task: &Task, corrections: &[String], revision: u64) -> String {
     // Keep the original text verbatim, including whitespace and line breaks.
     let mut body = format!(
@@ -101,10 +113,11 @@ pub fn assignment(intent: &str, task: &Task, corrections: &[String], revision: u
     } else {
         format!("全组只读，禁止改动文件。资源清单 {resources} 不授予写权。")
     };
+    let verification = verification_rules(task.writable);
     format!(
-        "{body}\n【模块负责人职责】\n{scope}\n\
-         可亲自完成并做局部验证。确需并行时才用 spawn_agent(fork_turns=\"none\")，传达要求与边界，勿传票据。\
-         由你复核和安排返工，不再设模块负责人。总管统一构建验收。\n\
+        "{body}\n【模块负责人职责】\n{scope}{verification}\n\
+         可亲自完成。确需并行时才用 spawn_agent(fork_turns=\"none\")，传达要求与边界，勿传票据。\
+         由你复核和安排返工，不再设模块负责人。若有总管，其职责仅为决策和最终统一验收。\n\
          核实全组停笔后仅你调用 zerg_team(action=report)，沿用 run_id、task 和 revision={revision}。\
          summary 写结论，evidence 写可复核位置或事实，各 1..{BRIEF_BYTES} UTF-8 字节，勿贴任务原文、源码、日志或票据。\
          未完成报 blocked=true 并说明原因。交付后停笔，返工在原对话无票 claim 新版本。"
@@ -166,6 +179,18 @@ mod tests {
     }
 
     #[test]
+    fn team_description_requires_review_before_acceptance() {
+        let mut tools = Vec::new();
+        register(&mut tools);
+        let text = tools[0]["description"].as_str().unwrap();
+        assert!(text.contains("status=delivered") && text.contains("writers stopped"));
+        assert!(text.contains("next_action=review") && text.contains("review passes"));
+        assert!(text.contains("legacy delivery flag only"));
+        assert!(text.contains("watch proof") && text.contains("receipt if missing"));
+        assert!(text.contains("accept(evidence,proof)"));
+    }
+
+    #[test]
     fn status_needs_no_task_or_ticket() {
         let mut tools = Vec::new();
         register(&mut tools);
@@ -214,9 +239,21 @@ mod tests {
             rest = rest.split_once(part).unwrap().1;
         }
         assert!(rest.contains("全组只读") && rest.contains("revision=3"));
+        assert!(rest.contains("不构建") && !rest.contains("集中构建"));
         task.writable = true;
         let text = assignment(intent, &task, &[], 1);
         assert!(text.contains("只可写") && text.contains("src/ui.rs"));
         assert!(text.contains("fork_turns=\"none\"") && text.contains("action=report"));
+        for part in [
+            "普通并行模块不编译",
+            "明确指定的一名执行侧集成负责人",
+            "确认其余写者停笔",
+            "用户授权和写入范围",
+            "集中构建并做公共验证",
+            "复验通过后提交版本和产物证据",
+            "决策和最终统一验收",
+        ] {
+            assert!(text.contains(part), "missing {part}");
+        }
     }
 }

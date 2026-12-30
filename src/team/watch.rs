@@ -52,7 +52,7 @@ pub(super) fn get(
             // Reuse the same owner, snapshot and file checks as an explicit receipt.
             // Incomplete evidence must not turn an ordinary watch into a lost reply.
             if matches!(watch.until, Until::Ready)
-                && reply["ready_to_build"] == true
+                && reply["status"] == "delivered"
                 && (team.fork.is_none() || reply["stopped"] == true)
                 && let Ok(mut receipt) = super::receipt::get(ctx, &team, bindings)
             {
@@ -238,10 +238,15 @@ mod tests {
         assert_eq!(watch.observe(&team, false)?.unwrap()["reason"], "dispatch");
         team.progress[2].thread_id = Some(bindings[2].thread_id.clone());
         watch.bindings = &bindings;
-        for (blocked, reason) in [(true, "blocked"), (false, "ready")] {
+        for (blocked, reason, status, next) in [
+            (true, "blocked", "blocked", "review_blocked"),
+            (false, "ready", "delivered", "review"),
+        ] {
             team.progress[2].phase = report(blocked);
             let result = watch.observe(&team, true)?.unwrap();
             assert_eq!(result["reason"], reason);
+            assert_eq!(result["status"], status);
+            assert_eq!(result["next_action"], next);
             assert_eq!(result["delivery"], "implementation");
             assert_eq!(result["ready_to_build"], !blocked);
             assert_eq!(result["tasks"], team.view()["tasks"]);
@@ -249,9 +254,15 @@ mod tests {
         team.outcome = Some(Outcome::Accepted {
             evidence: "verified".into(),
         });
-        assert_eq!(watch.observe(&team, true)?.unwrap()["reason"], "accepted");
+        let accepted = watch.observe(&team, true)?.unwrap();
+        assert_eq!(accepted["reason"], "accepted");
+        assert_eq!(accepted["next_action"], "none");
+        assert_eq!(accepted["ready_to_build"], false);
         team.outcome = Some(Outcome::Cancelled);
-        assert_eq!(watch.observe(&team, true)?.unwrap()["reason"], "cancelled");
+        let cancelled = watch.observe(&team, true)?.unwrap();
+        assert_eq!(cancelled["reason"], "cancelled");
+        assert_eq!(cancelled["next_action"], "none");
+        assert_eq!(cancelled["ready_to_build"], false);
         Ok(())
     }
 }

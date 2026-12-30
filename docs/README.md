@@ -16,7 +16,9 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 
 右键 Windows 通知区域的绿色 **Z**，选择 **检查更新**。有新版本时托盘会从公开的 GitHub Release 下载、校验并安装新版。托盘只在点击时联网，不会关闭 Codex。旧连接可以等工作结束后重启 Codex 再刷新。
 
-如果你装的是 **0.14.0**，请先从上方链接手动覆盖安装一次。自 0.14.1 起，托盘可以直接访问公开版本。网络受限时仍可手动下载安装。
+自 **0.14.4** 起，托盘直接从固定的 [GitHub Release 公开清单](https://github.com/EmberVers/ZERG/releases/latest/download/ZERG-Update.json) 读取版本号和安装包的 SHA-256 摘要，再按清单指定的版本标签（tag）下载对应的安装包。整个过程不占用 GitHub API 额度，无需 Git、GitHub CLI（`gh`）或 GitHub 账号。网络限制仍可能影响 GitHub 下载。
+
+如果你装的是 **0.14.0**，请从上方的公开下载入口获取最新版，手动覆盖安装一次。**0.14.1–0.14.3** 用户遇到 GitHub API 限流时，也可以从同一入口下载并覆盖安装一次。
 
 更新中断后，先恢复网络或腾出磁盘空间，再点一次 **检查更新**。从 0.14.2 起，安装器会先写临时文件，校验完整后才放到正式路径。已下载的完整安装包可以复用。若正式路径上已有损坏或被改动的文件，安装器会保留原件并停止。
 
@@ -27,9 +29,15 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 - 小任务直接做。长日志用 `zerg_execute` 在本机筛选，需要重复查阅时用 `zerg_index` 和 `zerg_search`。
 - 从同一份日志复制相邻几行，用 `zerg_search` 查原文（最多 512 个 UTF-8 字节）。保留行间的空格和换行格式。跨分块也可以查到原文和行号，已有索引无需重建。
 - 普通会话用 `zerg_run` 的 `auto` 模式提交独立任务。没有并行空间时交回当前会话。显式使用 `swarm` 可要求派工。强度默认 `medium`。写入须先获授权并指定各自独占的文件，资源声明用于协调，进程按宿主权限运行。
-- 只有受用户任命的总管才使用 `zerg_role` 任职。总管派工指定 `mode=swarm`，选择临时 Fork（`topology=forks`）或侧栏会话（`topology=foremen`），并填写 `delivery=research` 或 `implementation`。
-- 总管用 `zerg_team` 的 `watch` 默认等齐交付（`until=ready`）。侧栏的 `watch` 和 `receipt` 都要用 `bindings` 列全已派任务与会话的对应关系（`task`、`thread_id`）。两种方式都要确认 `ready_to_build=true`，Fork 还须确认 `stopped=true`。核验通过时，默认的 `watch` 会附上文件清单 `files` 和交付证明 `proof`。若缺少 `proof`，显式调用 `receipt` 获取。
-- 确认全员停笔后，总管核对调研证据，或对实现统一构建并验收。通过后用 `accept` 提交验收证据 `evidence` 和本次 `proof`。返工或交付文件变更后，旧证明失效，须重新获取回执并验收。
+- 只有受用户任命的总管才使用 `zerg_role` 任职。总管只做决策和最终验收，只对接模块负责人，不亲自写代码、编译、调试或测试。派工指定 `mode=swarm`，选择临时 Fork（`topology=forks`）或侧栏会话（`topology=foremen`）。全只读调研填 `delivery=research`，实现填 `delivery=implementation`，至少一岗有写入授权。每个写岗都要实际新建或修改清单内文件。
+
+### 交付与验收（0.14.4）
+
+1. 同批 Fork 各岗必须独立，不能互设依赖。模块并行实现期间各自只读自查或预览，不抢跑公共构建和测试。
+2. 总管用 `zerg_team` 的 `watch` 默认等齐交付（`until=ready`）。侧栏的 `watch` 和 `receipt` 都要用 `bindings` 列全已派任务与会话的对应关系（`task`、`thread_id`）。核对计划 `status=delivered` 并确认各岗及下级全员停笔，Fork 还须确认 `stopped=true`。默认 `watch` 核验成功会附上文件清单 `files` 和交付证明 `proof`，缺 `proof` 再取 `receipt`。
+3. 工具只报告事实，`next_action="review"` 提示 Agent 核对交付，不会自动通过。`status`、`watch` 和 `receipt` 保留 `ready_to_build` 作为旧接口的交付标记，不表示要求构建。纯调研直接审核结论和证据，纯文档核对内容，均无需编译。
+4. 需合编时，由执行侧一名指定的集成负责人在实现全员停笔后的下一阶段集中构建和公共验证，可由现任模块负责人兼任。必要时另派后续批次，授权独占写入实际验收记录。避免空派、并发构建和重复编译。问题交回原模块修正，停笔后由集成负责人复验，通过再附版本、产物位置和验证证据交验。
+5. 总管按用户要求核对每批交付，通过后用 `accept` 提交验收证据 `evidence` 和对应的 `proof`。返工或交付文件变更后，旧证明失效，须重新获取回执并验收。
 
 ## 从源码构建
 
@@ -40,4 +48,10 @@ cargo test --release --locked
 pwsh -NoProfile -File tray/Build.ps1 -Test
 ```
 
-默认输出在仓库上一级的 `Local\package\ZERG-Setup.exe`。可用 `-Output` 指定其他目录。测试默认离线运行。如需验证真实公开下载，可在输出目录运行 `./TrayTest.exe --online`。该检查只将最新正式版下载到测试目录并校验，不启动安装包。
+`tray/Build.ps1` 默认在仓库上一级的 `Local\package` 目录生成安装包 `ZERG-Setup.exe` 和更新清单 `ZERG-Update.json`。可用 `-Output` 指定其他目录。正式发布时，必须将同一次构建生成的这两个文件一起上传到对应版本的 GitHub Release，确保版本和安装包摘要一致。
+
+测试默认离线运行。如需验证真实公开下载，可在输出目录运行 `./TrayTest.exe --online`。该检查只将最新正式版下载到测试目录并校验，不启动安装包。
+
+## 许可
+
+ZERG 采用[自定义 MIT-NC 许可](../LICENSE)。你可以在工作和商业项目中使用 ZERG，也可以对用它开发的独立产品和服务收费。禁止出售 ZERG 本身、收费转售 ZERG 的修改版，或收费托管 ZERG 及其修改版。

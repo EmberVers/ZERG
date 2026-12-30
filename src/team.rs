@@ -206,7 +206,7 @@ impl Team {
     fn next_action(&self, status: &str) -> &'static str {
         match status {
             "accepted" | "cancelled" => "none",
-            "delivered" => "build",
+            "delivered" => "review",
             "blocked" => "review_blocked",
             _ if (0..self.progress.len())
                 .any(|i| matches!(self.task_action(i), "issue" | "reclaim")) =>

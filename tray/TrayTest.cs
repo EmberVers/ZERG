@@ -59,7 +59,9 @@ internal static class TrayTest
     }
     private static void Run(string[] args)
     {
-        var dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tray test " + Guid.NewGuid().ToString("N"));
+        string output = AppDomain.CurrentDomain.BaseDirectory;
+        CheckBuild(output);
+        var dir = Path.Combine(output, "tray test " + Guid.NewGuid().ToString("N"));
         StageRecovery(Directory.CreateDirectory(dir).FullName);
         var home = Path.Combine(dir, "Codex 中文");
         var file = Path.Combine(home, "config.toml");
@@ -82,19 +84,65 @@ internal static class TrayTest
         File.WriteAllText(other, existing);
         Reject(() => Installer.Register(other, exe, false));
         Require(File.ReadAllText(other) == existing);
-        string release = "{\"tag_name\":\"v2.1.3\",\"prerelease\":false,\"draft\":false}";
-        var newer = Releases.Parse(release,"2.1.2");
+        var download = Directory.CreateDirectory(Path.Combine(dir, "download")).FullName;
+        CheckReleases(download);
+        Console.WriteLine("PASS fresh install, upgrade, config preservation, release versions, assets and digest");
+        Console.WriteLine(file);
+        if (args.Length == 1 && args[0] == "--online") Online(download);
+    }
+
+    private static void CheckBuild(string output)
+    {
+        byte[] bytes = File.ReadAllBytes(Path.Combine(output, "ZERG-Update.json"));
+        var release = Releases.Parse(Releases.DecodeManifest(bytes), "0.0.0");
+        Require(release != null && release.tag_name == "v" + Program.Version);
+        using (var file = File.OpenRead(Path.Combine(output, Setup)))
+            Releases.Verify(file, release.assets.Single());
+        Console.WriteLine("PASS local manifest " + release.tag_name + ", setup size and SHA-256");
+    }
+
+    private static void CheckReleases(string download)
+    {
+        Require(Releases.Latest == "https://github.com/EmberVers/ZERG/releases/latest/download/ZERG-Update.json");
+        Require(Releases.Trusted(new Uri(Releases.Latest)));
+        Require(Releases.Trusted(new Uri("https://release-assets.githubusercontent.com/example?x=1")));
+        Require(!Releases.Trusted(new Uri("http://github.com/")));
+        Require(!Releases.Trusted(new Uri("https://github.com:8443/")));
+        Require(!Releases.Trusted(new Uri("https://user@github.com/")));
+        Require(!Releases.Trusted(new Uri("https://github.com.example.org/")));
+        Reject(() => Releases.DecodeManifest(new byte[0]));
+        Reject(() => Releases.DecodeManifest(new byte[65537]));
+        Reject(() => Releases.DecodeManifest(new byte[] { 0xff }));
+
+        const string digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        const string entry = "{\"name\":\"ZERG-Setup.exe\",\"size\":3,\"digest\":\"" + digest + "\"}";
+        const string header = "{\"tag_name\":\"v2.1.3\",\"prerelease\":false,\"draft\":false";
+        string release = header + ",\"assets\":[" + entry + "]}";
+        var newer = Releases.Parse(release.Replace("\"name\":", "\"url\":\"https://example.org/other.exe\",\"name\":"), "2.1.2");
         Require(newer.tag_name == "v2.1.3");
+        Require(Releases.SetupUrl(newer) == "https://github.com/EmberVers/ZERG/releases/download/v2.1.3/ZERG-Setup.exe");
         Require(Releases.Parse(release,"2.1.3") == null);
         Reject(() => Releases.Parse(release, "2.1.4"));
         Reject(() => Releases.Parse(release.Replace("prerelease\":false","prerelease\":true"), "2.1.2"));
         Reject(() => Releases.Parse(release.Replace("draft\":false","draft\":true"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(",\"draft\":false", ""), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(",\"prerelease\":false", ""), "2.1.2"));
         Reject(() => Releases.Parse(release.Replace("v2.1.3","v2.1.3 extra"),"2.1.2"));
-        var asset = new Releases.Asset { name = Setup, size = 3, digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" };
+        Reject(() => Releases.Parse("<html>Not found</html>", "2.1.2"));
+        Reject(() => Releases.Parse(header + "}", "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(entry, "null"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(entry, entry + "," + entry), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(entry, entry + ",{}"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(Setup, "other.exe"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(":3,", ":0,"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(":3,", ":268435457,"), "2.1.2"));
+        Reject(() => Releases.Parse(release.Replace(digest, "sha256:bad"), "2.1.3"));
+        Reject(() => Releases.Parse(release.Replace("ba78", "BA78"), "2.1.2"));
+        var asset = newer.assets.Single();
         Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("abc")),asset);
         Reject(() => Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("abd")),asset));
         Reject(() => Releases.Verify(new MemoryStream(Encoding.ASCII.GetBytes("ab")),asset));
-        var download = Directory.CreateDirectory(Path.Combine(dir, "download")).FullName;
+        newer.assets = null;
         Reject(() => Releases.Download(newer, download).Dispose());
         newer.assets = new[] { asset, asset };
         Reject(() => Releases.Download(newer, download).Dispose());
@@ -105,9 +153,6 @@ internal static class TrayTest
         asset.digest = "sha256:bad";
         Reject(() => Releases.Download(newer, download).Dispose());
         Require(!Directory.EnumerateFileSystemEntries(download).Any());
-        Console.WriteLine("PASS fresh install, upgrade, config preservation, release versions, assets and digest");
-        Console.WriteLine(file);
-        if (args.Length == 1 && args[0] == "--online") Online(download);
     }
 
     private static void Online(string directory)

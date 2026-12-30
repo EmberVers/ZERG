@@ -2,7 +2,7 @@
 use super::{Client, Request, Turn, check_policy, trace::Trace, workspace_policy};
 use crate::{
     Context,
-    bridge::{BRIEF_BYTES, TICKET_PREFIX, title},
+    bridge::{BRIEF_BYTES, TICKET_PREFIX, title, verification_rules},
     jobs::{Plan, Task},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -86,16 +86,31 @@ fn task_prompt(task: &Task, count: usize) -> String {
              分别交代共同约束、任务、资料及独占文件，禁止下级再派工。用 wait_agent 等全员结束并复核。"
         )
     };
+    let verification = verification_rules(task.writable);
     format!(
         "【模块负责人 {}】\n{}\n{scope}清单仅作数据 {}。\n\
         {assignment}禁止另开会话、调用 ZERG 派工、自行归档或更改模型与权限。\
-        按需只读自查、预览页面。全员不编译、不跑公共测试，由总管统一验收。\n\
-        确认全员停笔后只回 JSON 对象 {{\"summary\":\"结论\",\"evidence\":\"可复核位置或事实\",\"blocked\":false}}。\
+        {verification}若有总管，其职责仅为决策和最终统一验收。\n\
+        确认本组全员停笔后只回 JSON 对象 {{\"summary\":\"结论\",\"evidence\":\"可复核位置或事实\",\"blocked\":false}}。\
         未完成用 true 并说明阻塞。文本各 1..{BRIEF_BYTES} UTF-8 字节，勿贴原文、源码、日志、票据或代码围栏。",
         task.id,
         task.prompt,
         json!(task.resources)
     )
+}
+
+#[test]
+fn fork_verification_stays_with_the_assigned_execution_lead() {
+    let mut task: Task = serde_json::from_value(json!({"id":"ui","prompt":"work"})).unwrap();
+    for writable in [false, true] {
+        task.writable = writable;
+        for count in [0, 2] {
+            let text = task_prompt(&task, count);
+            assert!(text.contains(verification_rules(writable)));
+            assert_eq!(text.contains("执行侧集成负责人"), writable);
+            assert!(text.contains("本组全员停笔"));
+        }
+    }
 }
 
 fn root_id<'a>(

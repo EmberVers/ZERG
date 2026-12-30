@@ -5,8 +5,12 @@ use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 
 const MAX_CONTEXT: usize = 4096;
-const MANAGER_RULES: &str = "ZERG 总管只经模块负责人派工和返工，不亲写、不直派下级。\
-    zerg_run 用 swarm、forks 或 foremen、research 或 implementation。停笔后统一验收。";
+const MANAGER_RULES: &str = "ZERG 总管只做决策和最终验收，不写代码、不编译、不调试、不测试。\
+    只经模块负责人派工和返工，不直派下级。zerg_run 用 swarm、forks 或 foremen、research 或 implementation。\
+    调研只审证据，不构建。实现时由执行侧明确指定一名集成负责人（可由模块负责人兼任）。\
+    仅此人确认其余写者停笔后，才可按用户授权和写入范围集中构建并做公共验证，提交版本和产物证据。\
+    watch 到 status=delivered，核实全员停笔并审核交付。复用 watch 的 proof，缺失再取 receipt，\
+    审核通过才 accept(evidence,proof)。";
 const TOOL_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
 const REQUIRED: [&str; 3] = ["hook_event_name", "tool_name", "session_id"];
 
@@ -554,6 +558,26 @@ mod tests {
         event["hook_event_name"] = json!("PostToolUse");
         assert!(manager_output(&event).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn manager_reviews_evidence_without_running_verification() {
+        let out = manager_output(&json!({"hook_event_name":"UserPromptSubmit"})).unwrap();
+        let rules = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        for part in [
+            "不写代码、不编译、不调试、不测试",
+            "调研只审证据，不构建",
+            "执行侧明确指定一名集成负责人",
+            "确认其余写者停笔",
+            "用户授权和写入范围",
+            "status=delivered",
+            "核实全员停笔",
+            "审核通过才 accept(evidence,proof)",
+        ] {
+            assert!(rules.contains(part), "missing {part}");
+        }
     }
 
     #[test]

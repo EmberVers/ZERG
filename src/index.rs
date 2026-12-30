@@ -1,7 +1,8 @@
 use crate::Context;
 use anyhow::Result;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::time::Duration;
 
 const BLOCK: usize = 3072;
@@ -116,6 +117,118 @@ fn totals(db: &Connection, session: &str) -> Result<(i64, i64)> {
     )?)
 }
 
+fn fts_phrase(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+fn boundary_filter(query: &str, head: &str) -> (&'static str, Option<String>) {
+    let tail = &query[head.len()..];
+    let two_lines = !tail.contains('\n');
+    if !query.contains('\0') {
+        // Each LF is a possible cut. Only the first segment after it is
+        // guaranteed to fit in the next chunk, even if that chunk is tiny.
+        let head_indexed = head.chars().nth(2).is_some();
+        let starts = tail.split_inclusive('\n');
+        if (two_lines || !head_indexed) && starts.clone().all(|s| s.chars().nth(2).is_some()) {
+            let terms = starts
+                .map(|s| format!("^{}", fts_phrase(s)))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            return (
+                "c.id IN (SELECT rowid-1 FROM chunk_fts WHERE chunk_fts MATCH ?5)",
+                Some(terms),
+            );
+        }
+        if head_indexed {
+            return (
+                "c.id IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?5)",
+                Some(fts_phrase(head)),
+            );
+        }
+    }
+    // SQLite lower() would discard Unicode equivalents even for ASCII queries.
+    ("?5 IS NULL", None)
+}
+
+fn trigram_matches(cache: &mut Option<Connection>, query: &str, candidate: &str) -> Result<bool> {
+    // Index the query once. With equal character counts a phrase hit covers it all.
+    let db = match cache {
+        Some(db) => db,
+        None => {
+            let mut db = initialize(Connection::open_in_memory()?)?;
+            append(&mut db, "", "", query)?;
+            cache.insert(db)
+        }
+    };
+    Ok(db
+        .prepare_cached("SELECT 1 FROM chunk_fts WHERE chunk_fts MATCH ?1")?
+        .exists([fts_phrase(candidate)])?)
+}
+
+fn crossing_offsets(
+    db: &Connection,
+    row: &rusqlite::Row<'_>,
+    window: &mut Cow<'_, str>,
+    query: &str,
+    head_chars: usize,
+    breaks: usize,
+    verifier: &mut Option<Connection>,
+) -> Result<Vec<usize>> {
+    let source: i64 = row.get(0)?;
+    let mut id: i64 = row.get(7)?;
+    let original = row.get_ref(3)?.as_str()?;
+    let ascii_only = query.contains('\0');
+    let mut hits = Vec::new();
+    // A two-line quote can start only on the last line. Check just the
+    // possible suffixes, even if the same first line occurs thousands of times.
+    'candidate: for (lf, _) in original.rmatch_indices('\n').take(breaks) {
+        let Some((hit, _)) = original[..lf].char_indices().rev().nth(head_chars - 1) else {
+            continue;
+        };
+        let mut at = hit;
+        let mut needs_fts = false;
+        for expected in query.chars() {
+            if at == window.len() {
+                // Long lines overlap. Only LF cuts are disjoint.
+                if !window.ends_with('\n') {
+                    continue 'candidate;
+                }
+                let next: Option<String> = db
+                    .prepare_cached("SELECT body FROM chunks WHERE id=?1 AND source=?2")?
+                    .query_row(params![id + 1, source], |r| r.get(0))
+                    .optional()?;
+                let Some(next) = next else {
+                    continue 'candidate;
+                };
+                id += 1;
+                window.to_mut().push_str(&next);
+            }
+            let Some(actual) = window[at..].chars().next() else {
+                continue 'candidate;
+            };
+            if !actual.eq_ignore_ascii_case(&expected) {
+                if ascii_only
+                    || (actual.is_ascii() && expected.is_ascii())
+                    || matches!(actual, '\n' | '\0')
+                    || expected == '\n'
+                {
+                    continue 'candidate;
+                }
+                needs_fts = true;
+            }
+            at += actual.len_utf8();
+        }
+        // The complete phrase arm owns all matches contained in the original chunk.
+        if at > original.len()
+            && (!needs_fts || trigram_matches(verifier, query, &window[hit..at])?)
+        {
+            hits.push(hit);
+        }
+    }
+    hits.reverse();
+    Ok(hits)
+}
+
 fn lookup(
     db: &Connection,
     session: &str,
@@ -132,7 +245,7 @@ fn lookup(
     let phrase;
     let (join, filter, needle, marked) = if query.chars().nth(2).is_some() && !query.contains('\0')
     {
-        phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        phrase = fts_phrase(query);
         (
             "JOIN chunk_fts ON chunk_fts.rowid=c.id",
             "chunk_fts MATCH ?3",
@@ -148,30 +261,64 @@ fn lookup(
     } else {
         ("", "instr(lower(c.body), lower(?3)) > 0", query, "''")
     };
-    let sql = format!(
-        "SELECT s.id,s.label,c.line_start,c.body,
-                {marked},
-                EXISTS(SELECT 1 FROM chunks p WHERE p.id=c.id-1 AND p.source=c.source AND p.line_end=c.line_start),
-                EXISTS(SELECT 1 FROM chunks n WHERE n.id=c.id+1 AND n.source=c.source AND n.line_start=c.line_end)
+    let breaks = query.matches('\n').count() as i64;
+    let key = if breaks == 0 { "" } else { ",c.id,0" };
+    let continued = "EXISTS(SELECT 1 FROM chunks p WHERE p.id=c.id-1 AND p.source=c.source AND p.line_end=c.line_start)";
+    let exact = format!(
+        "SELECT s.id,s.label,c.line_start,c.body,{marked},{continued},
+                EXISTS(SELECT 1 FROM chunks n WHERE n.id=c.id+1 AND n.source=c.source AND n.line_start=c.line_end){key}
          FROM sources s JOIN chunks c ON c.source=s.id {join}
          WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {filter}
          ORDER BY s.id DESC,c.id LIMIT ?4"
     );
-    let mut stmt = db.prepare(&sql)?;
-    let mut rows = stmt.query(params![session, source, needle, limit])?;
+    let mut head_chars = 0;
+    let mut stmt;
+    let mut rows = if breaks == 0 {
+        stmt = db.prepare(&exact)?;
+        stmt.query(params![session, source, needle, limit])?
+    } else {
+        let head = query.split_inclusive('\n').next().unwrap();
+        head_chars = head.chars().count() - 1;
+        let (check, term) = boundary_filter(query, head);
+        // A complete hit always precedes a crossing hit in the same chunk.
+        // Limit only the complete arm until the boundary text is verified.
+        stmt = db.prepare(&format!(
+            "SELECT * FROM ({exact})
+             UNION ALL
+             SELECT s.id,s.label,c.line_start,c.body,NULL,{continued},0,c.id,1
+             FROM sources s JOIN chunks c ON c.source=s.id
+             JOIN chunks n ON n.id=c.id+1 AND n.source=c.source AND n.line_start>c.line_end
+             WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {check}
+             ORDER BY 1 DESC,8,9"
+        ))?;
+        stmt.query(params![session, source, needle, limit, term])?
+    };
     let mut hits = Vec::new();
     let mut bytes = 2; // JSON array brackets
     let mut previous = None;
+    let mut verifier = None;
     let chars = query.chars().count();
-    let breaks = query.matches('\n').count() as i64;
     'rows: while let Some(row) = rows.next()? {
         let source: i64 = row.get(0)?;
         let label = row.get_ref(1)?.as_str()?;
         let mut line: i64 = row.get(2)?;
-        let body = row.get_ref(3)?.as_str()?;
-        let marked = row.get_ref(4)?.as_str()?;
+        let mut window = Cow::Borrowed(row.get_ref(3)?.as_str()?);
+        let candidates = if breaks != 0 && row.get::<_, bool>(8)? {
+            crossing_offsets(
+                db,
+                row,
+                &mut window,
+                query,
+                head_chars,
+                breaks as usize,
+                &mut verifier,
+            )?
+        } else {
+            offsets(&window, row.get_ref(4)?.as_str()?, query)
+        };
         let mut last = 0;
-        for hit in offsets(body, marked, query) {
+        for hit in candidates {
+            let body: &str = &window;
             line += body[last..hit].matches('\n').count() as i64;
             last = hit;
             // A block can contain many matching lines. Repeated terms on the
@@ -407,6 +554,124 @@ mod tests {
         let hits = lookup(&db, "a", "🦀\r\n第二", Some(id), 1)?;
         assert_eq!(hits[0]["text"], "[ÉTÉ] 证据🦀\r\n第二行");
         assert_eq!(hits[0]["line_start"], 2);
+        assert_eq!(hits[0]["line_end"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_phrases_keep_trigram_case_folding() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        for (raw, term, matches) in [
+            ("Σ", "ς", true),
+            ("µ", "μ", true),
+            ("ſ", "S", true),
+            ("Ა", "ა", false),
+            ("I", "ı", false),
+            ("İ", "i", false),
+        ] {
+            for (text, query) in [
+                (format!("prefix\n{raw}"), format!("prefix\n{term}")),
+                (format!("{raw}\nsuffix"), format!("{term}\nsuffix")),
+            ] {
+                let pad = ".".repeat(BLOCK - text.find('\n').unwrap() - 2);
+                for body in [&text, &format!("{pad}\n{text}")] {
+                    let id = append(&mut db, "a", "case", body)?;
+                    let hits = lookup(&db, "a", &query, Some(id), 1)?;
+                    assert_eq!(hits[0]["source"] == id, matches, "{query:?}");
+                    if matches {
+                        assert_eq!(hits[0]["text"], text);
+                    }
+                }
+            }
+        }
+        let short = format!("{}\nſ\nK", ".".repeat(BLOCK - 4));
+        let id = append(&mut db, "a", "short", &short)?;
+        assert_eq!(lookup(&db, "a", "s\nk", Some(id), 1)?[0]["text"], "ſ\nK");
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_limit_counts_verified_hits_in_source_and_line_order() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let query = "tag\r\nété";
+        let older = append(&mut db, "a", "old", query)?;
+        let first = "Tag\r\nÉté one\r\n";
+        let last = "\nTAG\r\n";
+        let pad = ".".repeat(BLOCK - first.len() - last.len());
+        let text = format!("{first}{pad}{last}ÉTÉ two\r\nTag\r\nété three");
+        let id = append(&mut db, "a", "mixed", &text)?;
+        for _ in 0..4 {
+            append(&mut db, "a", "prefix", "Tag\r\nmiss")?;
+        }
+        append(&mut db, "a", "left", "Tag\r\n")?;
+        append(&mut db, "a", "right", "été")?;
+        append(&mut db, "b", "private", query)?;
+        let hits = lookup(&db, "a", query, None, 4)?;
+        assert_eq!(hits[0]["line_start"], 1);
+        assert_eq!(hits[1]["source"], id);
+        assert_eq!(hits[1]["line_start"], 4);
+        assert_eq!(hits[1]["line_end"], 5);
+        assert_eq!(hits[1]["text"], "TAG\r\nÉTÉ two");
+        assert_eq!(hits[2]["line_start"], 6);
+        assert_eq!(hits[3]["source"], older);
+        let limited = lookup(&db, "a", query, Some(id), 2)?;
+        assert_eq!(limited, json!([hits[0], hits[1]]));
+        Ok(())
+    }
+
+    #[test]
+    fn short_repeated_prefix_requires_the_actual_boundary() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let left = "X\n".repeat(BLOCK / 2);
+        let id = append(&mut db, "a", "hit", &format!("{left}Ta\"g extra"))?;
+        append(&mut db, "a", "wrong start", &format!("{left}other Ta\"g"))?;
+        let wrong = "Y\n".repeat(BLOCK / 2);
+        append(&mut db, "a", "wrong end", &format!("{wrong}Ta\"g"))?;
+        for query in ["x\nt", "x\nta\"g"] {
+            let hits = lookup(&db, "a", query, None, 1)?;
+            assert_eq!(hits[0]["source"], id);
+            assert_eq!(hits[0]["line_start"], BLOCK / 2);
+            assert_eq!(hits[0]["text"], "X\nTa\"g extra");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_head_matches_at_either_lf_before_applying_limit() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let split = |left: &str, right: &str| {
+            format!("{}\n{left}{right}", ".".repeat(BLOCK - 1 - left.len()))
+        };
+        let first = append(&mut db, "a", "first", &split("Q\n", "OK\nEnd"))?;
+        let second = append(&mut db, "a", "second", &split("Q\nOK\n", "End"))?;
+        // The long final line leaves just "OK" and its LF in the middle chunk.
+        let long = split("Q\n", "OK\nEnd") + &".".repeat(BLOCK);
+        let both = append(&mut db, "a", "both", &long)?;
+        append(&mut db, "a", "wrong tail", &split("Q\n", "OK\nmiss"))?;
+        append(&mut db, "a", "wrong middle", &split("Q\nNO\n", "End"))?;
+
+        let hits = lookup(&db, "a", "q\nok\nend", None, 3)?;
+        for (i, id) in [both, second, first].into_iter().enumerate() {
+            assert_eq!(hits[i]["source"], id);
+            assert_eq!(hits[i]["line_start"], 2);
+            assert_eq!(hits[i]["line_end"], 4);
+            assert!(hits[i]["text"].as_str().unwrap().starts_with("Q\nOK\nEnd"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_query_reaches_long_line_after_short_middle_chunk() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let query = format!("é\nx\n{}", "a".repeat(507));
+        assert_eq!(query.len(), OVERLAP);
+        let text = format!("{}É\nX\n{}", ".".repeat(BLOCK - 3), "A".repeat(BLOCK * 2));
+        let id = append(&mut db, "a", "log", &text)?;
+        let hits = lookup(&db, "a", &query, Some(id), 1)?;
+        let snippet = hits[0]["text"].as_str().unwrap();
+        assert!(snippet.contains(&query.to_uppercase()) && snippet.len() <= EXCERPT);
+        assert!(snippet.starts_with(CUT) && snippet.ends_with(CUT));
+        assert_eq!(hits[0]["line_start"], 1);
         assert_eq!(hits[0]["line_end"], 3);
         Ok(())
     }

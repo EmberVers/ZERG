@@ -31,7 +31,13 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 - 普通会话用 `zerg_run` 的 `auto` 模式提交独立任务。没有并行空间时交回当前会话。显式使用 `swarm` 可要求派工。强度默认 `medium`。写入须先获授权并指定各自独占的文件，资源声明用于协调，进程按宿主权限运行。
 - 只有受用户任命的总管才使用 `zerg_role` 任职。总管只做决策和最终验收，只对接模块负责人，不亲自写代码、编译、调试或测试。派工指定 `mode=swarm`，选择临时 Fork（`topology=forks`）或侧栏会话（`topology=foremen`）。全只读调研填 `delivery=research`，实现填 `delivery=implementation`，至少一岗有写入授权。每个写岗都要实际新建或修改清单内文件。
 
-### 交付与验收（0.14.4）
+- 多岗侧栏反复监控时可用[重复正文引用](sidebar-repeat.md)缩短输出，不减少查询。
+
+  自 **0.14.5** 起，Windows 安装器将 `sidebar-repeat.md` 放在本次安装版本的 `ZERG-Tray.exe` 同目录（`%LOCALAPPDATA%\ZERG\versions\<版本-摘要>\`），不改全局工作纪律或技能。
+
+  可在已有的 `functions.exec` 调用中顺带读取该文件，按需复用其中的示例，无需额外调用轮次。首次显示全文，后续仅在能确认正文和签名均未变化且原文仍可见时引用编号。遇到异常或无法确认时显示受影响项的全文，复核和终验时全部显示全文。
+
+### 交付与验收（自 0.14.4 起）
 
 1. 同批 Fork 各岗必须独立，不能互设依赖。模块并行实现期间各自只读自查或预览，不抢跑公共构建和测试。
 2. 总管用 `zerg_team` 的 `watch` 默认等齐交付（`until=ready`）。侧栏的 `watch` 和 `receipt` 都要用 `bindings` 列全已派任务与会话的对应关系（`task`、`thread_id`）。核对计划 `status=delivered` 并确认各岗及下级全员停笔，Fork 还须确认 `stopped=true`。默认 `watch` 核验成功会附上文件清单 `files` 和交付证明 `proof`，缺 `proof` 再取 `receipt`。

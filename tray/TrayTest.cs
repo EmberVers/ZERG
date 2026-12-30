@@ -74,11 +74,32 @@ internal static class TrayTest
         Require(config.StartsWith(original) && config.Contains("[mcp_servers.zerg]"));
         var exe = Path.Combine(Path.GetDirectoryName(installed), "zerg.exe");
         Require(File.Exists(exe) && config.Contains(exe.Replace('\\','/')));
-        Require(Installer.Apply(dir, home, null, true) == installed && config == File.ReadAllText(file));
+        const string reference = "sidebar-repeat.md";
+        var path = Path.Combine(Path.GetDirectoryName(installed), reference);
+        var expected = File.ReadAllBytes(path);
+        using (var resource = typeof(TrayTest).Assembly.GetManifestResourceStream(reference))
+        using (var staged = File.OpenRead(path))
+        {
+            Require(expected.Length > 0 && Installer.Hash(resource) == Installer.Hash(staged));
+            Require(Installer.Apply(dir, home, null, true) == installed && config == File.ReadAllText(file));
+        }
+        Require(File.ReadAllBytes(path).SequenceEqual(expected));
         string oldPath = Path.Combine(dir, "0.0.1-old", "zerg.exe").Replace('\\','/');
         File.WriteAllText(file, config.Replace(exe.Replace('\\','/'), oldPath));
         Installer.Apply(dir, home, null, true);
         Require(File.ReadAllText(file) == config);
+        var devRoot = Path.Combine(dir, "dev");
+        var attach = Path.Combine(dir, "release.py");
+        File.WriteAllText(attach, "# offline fixture");
+        var devTray = Installer.Apply(devRoot, home, attach, false);
+        var devPath = Path.Combine(Path.GetDirectoryName(devTray), reference);
+        Require(File.ReadAllBytes(devPath).SequenceEqual(expected));
+        var conflict = (byte[])expected.Clone();
+        conflict[0] ^= 1;
+        File.WriteAllBytes(devPath, conflict);
+        try { Installer.Apply(devRoot, home, attach, false); throw new Exception("Expected reference conflict."); }
+        catch (IOException) { Require(File.ReadAllBytes(devPath).SequenceEqual(conflict)); }
+        Require(File.ReadAllBytes(path).SequenceEqual(expected));
         var other = Path.Combine(home, "other.toml");
         string existing = "[mcp_servers.zerg]\ncommand='existing'\n";
         File.WriteAllText(other, existing);

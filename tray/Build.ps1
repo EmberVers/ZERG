@@ -26,7 +26,8 @@ $versionFile = Join-Path $Output "Version.cs"
 [IO.File]::WriteAllText($versionFile,('[assembly:System.Reflection.AssemblyVersion("' + $version + '.0")]'))
 $options = @("/nologo","/optimize+","/platform:x64","/codepage:65001","/warnaserror+",
     "/r:System.Drawing.dll","/r:System.Windows.Forms.dll","/r:System.Web.Extensions.dll",
-    "/r:Microsoft.CSharp.dll","/r:Microsoft.VisualBasic.dll","/resource:$Binary,zerg.exe",$versionFile)
+    "/r:Microsoft.CSharp.dll","/r:Microsoft.VisualBasic.dll","/resource:$Binary,zerg.exe",
+    "/resource:$repo\docs\sidebar-repeat.md,sidebar-repeat.md",$versionFile)
 $options += @('Program.cs','Tray.cs','Releases.cs','Installer.cs') | ForEach-Object {Join-Path $PSScriptRoot $_}
 $setup = Join-Path $Output "ZERG-Setup.exe"
 & $compiler /target:winexe "/out:$setup" "/resource:$repo\LICENSE,ZERG-LICENSE.txt" @options

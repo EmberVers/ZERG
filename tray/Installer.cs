@@ -82,6 +82,9 @@ internal static class Installer
         string binary = Path.Combine(Path.GetDirectoryName(tray), "zerg.exe");
         using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("zerg.exe"))
             Stage(input, binary);
+        const string reference = "sidebar-repeat.md";
+        using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(reference))
+            Stage(input, Path.Combine(Path.GetDirectoryName(tray), reference));
         string dev = attach ?? (File.Exists(marker) ? File.ReadAllText(marker, Utf8) : null);
         if (dev == null)
             Register(config, binary, upgrade);

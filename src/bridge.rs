@@ -2,6 +2,7 @@
 mod delivery;
 
 use crate::{jobs::Task, tool};
+pub(crate) use delivery::validate_briefs;
 pub use delivery::validate_delivery;
 use serde_json::{Value, json};
 

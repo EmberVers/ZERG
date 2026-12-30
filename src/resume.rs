@@ -1,9 +1,17 @@
-use crate::{Context, jobs, journal, store};
+use crate::{Context, jobs, journal, store, team};
 use anyhow::Result;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub fn snapshot(ctx: &Context) -> Result<Value> {
+    read(ctx, team::History::Recent)
+}
+
+pub fn hook_snapshot(ctx: &Context) -> Result<Value> {
+    read(ctx, team::History::Hook)
+}
+
+fn read(ctx: &Context, history: team::History) -> Result<Value> {
     let mut snapshot = journal::resume(ctx)?;
     // The role is current session state, never inferred from journal entries.
     snapshot["role"] = json!(crate::role::name(ctx)?);
@@ -16,7 +24,7 @@ pub fn snapshot(ctx: &Context) -> Result<Value> {
     }
     snapshot["recent_runs"] = Value::Array(recent);
     // A malformed or busy team journal must not prevent ordinary session recovery.
-    if let Ok(teams) = crate::team::recent(ctx)
+    if let Ok(teams) = team::recent(ctx, history)
         && !teams.is_empty()
     {
         snapshot["recent_teams"] = Value::Array(teams);

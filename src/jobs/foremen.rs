@@ -56,7 +56,7 @@ pub(super) fn check_ownership(plan: &Plan) -> Result<()> {
                 !files
                     .iter()
                     .any(|other| other.starts_with(&file) || file.starts_with(other)),
-                "overlapping write resources in foremen plan"
+                "overlapping write resources"
             );
             files.push(file);
         }
@@ -151,6 +151,9 @@ mod tests {
         assert!(check_ownership(&plan).is_err());
         plan.tasks[1].resources[0] = "src/a/file".into();
         assert!(check_ownership(&plan).is_err());
+        plan.tasks.swap(0, 1);
+        assert!(check_ownership(&plan).is_err());
+        plan.tasks.swap(0, 1);
         plan.tasks[1].resources[0] = "src/ab".into();
         check_ownership(&plan)?;
         assert_eq!(routing::capacity(&plan), 3);

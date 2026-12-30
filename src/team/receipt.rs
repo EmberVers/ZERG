@@ -1,5 +1,5 @@
-//! A receipt pins a delivered plan and its declared files across a host-run build.
-use super::{Action, Baseline, Binding, Outcome, Team, ledger};
+//! A receipt pins a delivered plan and its declared files through acceptance.
+use super::{Baseline, Binding, Team, ledger};
 use crate::{Context, bridge, context::checked_candidate, scope};
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -37,7 +37,12 @@ fn proof(team: &Team, state: &[u8; 32], files: &[Value]) -> Result<String> {
     ))
 }
 
-pub(super) fn get(ctx: &Context, team: &Team, bindings: &[Binding]) -> Result<Value> {
+pub(super) fn attach(
+    ctx: &Context,
+    team: &Team,
+    bindings: &[Binding],
+    reply: &mut Value,
+) -> Result<()> {
     let state = snapshot(ctx, team)?;
     team.check_bindings(bindings)?;
     let files = manifest(ctx, team)?;
@@ -45,16 +50,17 @@ pub(super) fn get(ctx: &Context, team: &Team, bindings: &[Binding]) -> Result<Va
         snapshot(ctx, &ledger::load(ctx, &team.run_id)?)? == state,
         "交付已变更，请重新核验"
     );
-    let mut result = team.view();
-    result["proof"] = json!(proof(team, &state, &files)?);
-    result["files"] = Value::Array(files);
+    let proof = proof(team, &state, &files)?;
+    // A failed receipt must leave the original watch reply intact.
     ensure!(
-        !serde_json::to_string(&result)?
+        !serde_json::to_string(&(&*reply, &proof, &files))?
             .to_ascii_lowercase()
             .contains(bridge::TICKET_PREFIX),
         "回执包含票据标记"
     );
-    Ok(result)
+    reply["proof"] = Value::String(proof);
+    reply["files"] = Value::Array(files);
+    Ok(())
 }
 
 pub(super) fn accept(
@@ -80,21 +86,10 @@ pub(super) fn accept(
     // No filesystem I/O under the write transaction. A concurrent revision,
     // cancellation or new report must invalidate the entire comparison.
     let actual = proof(team, &state, &manifest(ctx, team)?)?;
-    ensure!(expected == actual, "交付或文件已变更，请重新核验并构建");
+    ensure!(expected == actual, "交付或文件已变更，请重新核验");
     ledger::update(ctx, &team.run_id, |current| {
         ensure!(snapshot(ctx, current)? == state, "交付已变更，请重新核验");
-        current.apply(
-            &ctx.session,
-            Action::Accept {
-                evidence,
-                proof: None,
-            },
-        )?;
-        // Keep the legacy ledger shape and the full caller evidence allowance.
-        let Some(Outcome::Accepted { evidence }) = &mut current.outcome else {
-            bail!("未记录验收结果");
-        };
-        evidence.push_str(&format!("\nproof={actual}"));
+        current.record_acceptance(evidence, Some(&actual))?;
         Ok(json!({
             "run_id":team.run_id, "status":"accepted", "ready_to_build":false,
             "next_action":"none", "proof":actual, "delivery":current.delivery()

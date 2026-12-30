@@ -14,17 +14,11 @@ pub(crate) fn validate_forks(ctx: &Context, plan: &Plan) -> Result<Option<PathBu
     );
     ensure!(!plan.persistent, "fork persistence is managed by ZERG");
     let root = validate(ctx, plan)?;
-    foremen::check_ownership(plan)?;
     let first = &plan.tasks[0];
-    let mut keys = HashSet::new();
     for task in &plan.tasks {
         ensure!(
-            task.depends_on.is_empty()
-                && task
-                    .resources
-                    .iter()
-                    .all(|s| keys.insert(resources::key(s))),
-            "forks require independent tasks with disjoint resources"
+            task.depends_on.is_empty(),
+            "forks require independent tasks"
         );
         ensure!(
             task.effort == first.effort && task.writable == first.writable,
@@ -33,6 +27,19 @@ pub(crate) fn validate_forks(ctx: &Context, plan: &Plan) -> Result<Option<PathBu
         ensure!(
             !task.prompt.to_ascii_lowercase().contains(TICKET_PREFIX),
             "do not pass claim tickets to forks"
+        );
+    }
+    if first.writable {
+        // File ownership already rejects both equal paths and nested paths.
+        foremen::check_ownership(plan)?;
+    } else {
+        let mut keys = HashSet::new();
+        ensure!(
+            plan.tasks
+                .iter()
+                .flat_map(|task| &task.resources)
+                .all(|name| keys.insert(resources::key(name))),
+            "forks require disjoint resources"
         );
     }
     Ok(root)
@@ -102,7 +109,12 @@ pub(super) fn create(
     }
     fields.entry("timeout_secs").or_insert(json!(900));
     fields.entry("max_parallel").or_insert(json!(n));
-    let plan = parse_plan(args)?;
+    let mut plan = parse_plan(args)?;
+    ensure!(
+        (n..=4).contains(&plan.max_parallel),
+        "forks require max_parallel in {n}..=4 for {n} tasks"
+    );
+    plan.max_parallel = n;
     team::forks::create(ctx, &plan, &intent, &counts, dry_run)
 }
 
@@ -131,7 +143,39 @@ mod tests {
         assert_eq!(view["tasks"].as_array().unwrap().len(), 1);
         assert!(!view.to_string().contains("private-one"));
         plan["max_parallel"] = json!(2);
-        assert!(create(&ctx, plan, Some("swarm"), true).is_err());
+        let view = create(&ctx, plan, Some("swarm"), true).unwrap();
+        assert_eq!(view["max_parallel"], 1);
+    }
+
+    #[test]
+    fn three_forks_use_one_wave_with_spare_capacity() -> Result<()> {
+        let ctx = context();
+        let mut plan = json!({"topology":"forks","mode":"swarm","delivery":"research",
+        "dry_run":true,"intent":"shared","tasks":[
+            {"id":"a","prompt":"first","resources":["src"]},
+            {"id":"b","prompt":"second","resources":["src/a"]},
+            {"id":"c","prompt":"third"}
+        ]});
+        assert_eq!(crate::jobs::run(&ctx, plan.clone())?["max_parallel"], 3);
+        for cap in [3, 4] {
+            plan["max_parallel"] = json!(cap);
+            let view = crate::jobs::run(&ctx, plan.clone())?;
+            assert_eq!(view["route"], "forks");
+            assert_eq!(view["max_parallel"], 3);
+            assert_eq!(view["tasks"].as_array().unwrap().len(), 3);
+        }
+        for cap in [
+            json!(2),
+            json!(5),
+            json!(3.5),
+            json!("4"),
+            json!(true),
+            Value::Null,
+        ] {
+            plan["max_parallel"] = cap;
+            assert!(crate::jobs::run(&ctx, plan.clone()).is_err());
+        }
+        Ok(())
     }
 
     #[test]

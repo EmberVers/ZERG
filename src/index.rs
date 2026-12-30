@@ -10,6 +10,8 @@ const OVERLAP: usize = 512;
 const EXCERPT: usize = 720;
 const CUT: &str = "[…]";
 const RESULT_BYTES: usize = 10_000;
+// With no trigram anchor, cap input even for a miss (at most 1.5 MiB of bodies).
+const HAN_SCAN_CHUNKS: usize = 512;
 
 pub fn add(ctx: &Context, label: &str, text: &str) -> Result<i64> {
     append(&mut open(ctx)?, &ctx.session, label, text)
@@ -135,19 +137,19 @@ fn boundary_filter(query: &str, head: &str) -> (&'static str, Option<String>) {
                 .collect::<Vec<_>>()
                 .join(" OR ");
             return (
-                "c.id IN (SELECT rowid-1 FROM chunk_fts WHERE chunk_fts MATCH ?5)",
+                "c.id IN (SELECT rowid-1 FROM chunk_fts WHERE chunk_fts MATCH ?4)",
                 Some(terms),
             );
         }
         if head_indexed {
             return (
-                "c.id IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?5)",
+                "c.id IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?4)",
                 Some(fts_phrase(head)),
             );
         }
     }
     // SQLite lower() would discard Unicode equivalents even for ASCII queries.
-    ("?5 IS NULL", None)
+    ("?4 IS NULL", None)
 }
 
 fn trigram_matches(cache: &mut Option<Connection>, query: &str, candidate: &str) -> Result<bool> {
@@ -229,6 +231,21 @@ fn crossing_offsets(
     Ok(hits)
 }
 
+// Keep only keys in the ordered candidate cursors. Read bodies and compute
+// highlights on demand, including when many chunks overlap on a single line.
+fn chunk_details(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    db.prepare(
+        "SELECT c.source,s.label,c.line_start,c.body,
+                CASE WHEN ?2 IS NULL THEN '' ELSE
+                    (SELECT highlight(chunk_fts,0,?3,'') FROM chunk_fts
+                     WHERE rowid=c.id AND chunk_fts MATCH ?2) END,
+                EXISTS(SELECT 1 FROM chunks p WHERE p.id=c.id-1 AND p.source=c.source AND p.line_end=c.line_start),
+                EXISTS(SELECT 1 FROM chunks n WHERE n.id=c.id+1 AND n.source=c.source AND n.line_start=c.line_end),
+                c.id
+         FROM chunks c JOIN sources s ON s.id=c.source WHERE c.id=?1",
+    )
+}
+
 fn lookup(
     db: &Connection,
     session: &str,
@@ -242,68 +259,71 @@ fn lookup(
     }
     let limit = if query.is_empty() { 1 } else { limit.min(12) };
     // Quoted trigram phrases keep punctuation literal. Short terms have no trigrams.
-    let phrase;
-    let (join, filter, needle, marked) = if query.chars().nth(2).is_some() && !query.contains('\0')
-    {
-        phrase = fts_phrase(query);
+    let phrase =
+        (query.chars().nth(2).is_some() && !query.contains('\0')).then(|| fts_phrase(query));
+    let (join, filter) = if phrase.is_some() {
         (
             "JOIN chunk_fts ON chunk_fts.rowid=c.id",
             "chunk_fts MATCH ?3",
-            phrase.as_str(),
-            // Make the first inserted byte differ from the first matched byte.
-            // Comparing prefixes then works even if the marker occurs in the log.
-            if query.starts_with('[') {
-                "highlight(chunk_fts,0,']','')"
-            } else {
-                "highlight(chunk_fts,0,'[','')"
-            },
         )
     } else {
-        ("", "instr(lower(c.body), lower(?3)) > 0", query, "''")
+        ("", "instr(lower(c.body), lower(?3)) > 0")
     };
+    let needle = phrase.as_deref().unwrap_or(query);
+    // Keep the marker distinct from the first matched byte even in logs containing it.
+    let marker = if query.starts_with('[') { "]" } else { "[" };
     let breaks = query.matches('\n').count() as i64;
-    let key = if breaks == 0 { "" } else { ",c.id,0" };
-    let continued = "EXISTS(SELECT 1 FROM chunks p WHERE p.id=c.id-1 AND p.source=c.source AND p.line_end=c.line_start)";
     let exact = format!(
-        "SELECT s.id,s.label,c.line_start,c.body,{marked},{continued},
-                EXISTS(SELECT 1 FROM chunks n WHERE n.id=c.id+1 AND n.source=c.source AND n.line_start=c.line_end){key}
-         FROM sources s JOIN chunks c ON c.source=s.id {join}
-         WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {filter}
-         ORDER BY s.id DESC,c.id LIMIT ?4"
+        "SELECT s.id,c.id,0,c.line_end FROM sources s JOIN chunks c ON c.source=s.id {join}
+         WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {filter}"
     );
     let mut head_chars = 0;
-    let mut stmt;
-    let mut rows = if breaks == 0 {
-        stmt = db.prepare(&exact)?;
-        stmt.query(params![session, source, needle, limit])?
+    let (keys, term) = if breaks == 0 {
+        (exact, None)
     } else {
         let head = query.split_inclusive('\n').next().unwrap();
         head_chars = head.chars().count() - 1;
         let (check, term) = boundary_filter(query, head);
         // A complete hit always precedes a crossing hit in the same chunk.
-        // Limit only the complete arm until the boundary text is verified.
-        stmt = db.prepare(&format!(
-            "SELECT * FROM ({exact})
-             UNION ALL
-             SELECT s.id,s.label,c.line_start,c.body,NULL,{continued},0,c.id,1
-             FROM sources s JOIN chunks c ON c.source=s.id
-             JOIN chunks n ON n.id=c.id+1 AND n.source=c.source AND n.line_start>c.line_end
-             WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {check}
-             ORDER BY 1 DESC,8,9"
-        ))?;
-        stmt.query(params![session, source, needle, limit, term])?
+        (
+            format!(
+                "{exact}
+                 UNION ALL
+                 SELECT s.id,c.id,1,c.line_end
+                 FROM sources s JOIN chunks c ON c.source=s.id
+                 JOIN chunks n ON n.id=c.id+1 AND n.source=c.source AND n.line_start>c.line_end
+                 WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND {check}"
+            ),
+            term,
+        )
     };
+    let preview = if query.is_empty() { "LIMIT 1" } else { "" };
+    let mut stmt = db.prepare(&format!("{keys} ORDER BY 1 DESC,2,3 {preview}"))?;
+    let mut rows = if breaks == 0 {
+        stmt.query(params![session, source, needle])?
+    } else {
+        stmt.query(params![session, source, needle, term])?
+    };
+    let mut details = chunk_details(db)?;
     let mut hits = Vec::new();
     let mut bytes = 2; // JSON array brackets
     let mut previous = None;
     let mut verifier = None;
     let chars = query.chars().count();
-    'rows: while let Some(row) = rows.next()? {
+    'rows: while let Some(key) = rows.next()? {
+        // A long matching line can span arbitrarily many single-line chunks.
+        if previous == Some((key.get(0)?, key.get(3)?)) {
+            continue;
+        }
+        let crossing: bool = key.get(2)?;
+        let highlight = if crossing { None } else { phrase.as_deref() };
+        let mut chunk = details.query(params![key.get::<_, i64>(1)?, highlight, marker])?;
+        let row = chunk.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let source: i64 = row.get(0)?;
         let label = row.get_ref(1)?.as_str()?;
         let mut line: i64 = row.get(2)?;
         let mut window = Cow::Borrowed(row.get_ref(3)?.as_str()?);
-        let candidates = if breaks != 0 && row.get::<_, bool>(8)? {
+        let candidates = if crossing {
             crossing_offsets(
                 db,
                 row,
@@ -363,8 +383,8 @@ fn lookup(
     Ok(Value::Array(hits))
 }
 
-// Fall back only for plain terms. Paths, quoted phrases, punctuation, short
-// tokens and multiline evidence keep literal semantics. A chunk-level AND
+// Fall back only for plain terms. The only short tokens admitted are pairs
+// of Han characters. Paths and quoted phrases stay literal. A chunk-level AND
 // is a candidate, never proof that the terms describe the same log entry.
 fn related_lines(
     db: &Connection,
@@ -381,7 +401,14 @@ fn related_lines(
         .collect();
     if !(2..=6).contains(&terms.len())
         || terms.iter().any(|term| {
-            term.chars().count() < 3 || !term.chars().all(|c| c.is_alphanumeric() || c == '_')
+            if term.chars().nth(2).is_some() {
+                !term.chars().all(|c| c.is_alphanumeric() || c == '_')
+            } else {
+                term.chars().count() != 2
+                    || !term
+                        .chars()
+                        .all(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'))
+            }
         })
     {
         return Ok(json!([]));
@@ -393,26 +420,51 @@ fn related_lines(
     }
     let phrase = terms
         .iter()
-        .map(|s| format!("\"{s}\""))
+        .filter(|s| s.chars().nth(2).is_some())
+        .map(|s| fts_phrase(s))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let mut stmt = db.prepare(
-        "SELECT c.source,s.label,c.line_start,c.body,
-                EXISTS(SELECT 1 FROM chunks p WHERE p.id=c.id-1 AND p.source=c.source AND p.line_end=c.line_start),
-                EXISTS(SELECT 1 FROM chunks n WHERE n.id=c.id+1 AND n.source=c.source AND n.line_start=c.line_end)
-         FROM chunk_fts JOIN chunks c ON chunk_fts.rowid=c.id JOIN sources s ON c.source=s.id
-         WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND chunk_fts MATCH ?3
-         ORDER BY s.id DESC,c.id LIMIT 64"
-    )?;
-    let mut rows = stmt.query(params![session, source, phrase])?;
+    let mut stmt;
+    let mut rows = if phrase.is_empty() {
+        // Bound the input before looking for any term, not the number of
+        // matching chunks. Start with the requested source or newest sources.
+        let scope = if source.is_some() {
+            "s.id=?2"
+        } else {
+            "?2 IS NULL"
+        };
+        stmt = db.prepare(&format!(
+            "SELECT s.id,c.id,c.line_end FROM sources s CROSS JOIN chunks c ON c.source=s.id
+             WHERE s.session=?1 AND {scope}
+             ORDER BY s.id DESC,c.id LIMIT ?3",
+        ))?;
+        stmt.query(params![session, source, HAN_SCAN_CHUNKS])?
+    } else {
+        stmt = db.prepare(
+            "SELECT s.id,c.id,c.line_end FROM chunk_fts JOIN chunks c ON chunk_fts.rowid=c.id
+             JOIN sources s ON c.source=s.id
+             WHERE s.session=?1 AND (?2 IS NULL OR s.id=?2) AND chunk_fts MATCH ?3
+             ORDER BY s.id DESC,c.id",
+        )?;
+        stmt.query(params![session, source, phrase])?
+    };
+    let mut details = chunk_details(db)?;
     let mut hits = Vec::new();
     let mut bytes = 2;
     let mut previous = None;
-    'rows: while let Some(row) = rows.next()? {
+    'rows: while let Some(key) = rows.next()? {
+        if previous == Some((key.get(0)?, key.get(2)?)) {
+            continue;
+        }
+        let mut chunk = details.query(params![key.get::<_, i64>(1)?, None::<&str>, ""])?;
+        let row = chunk.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let id: i64 = row.get(0)?;
         let label = row.get_ref(1)?.as_str()?;
         let first: i64 = row.get(2)?;
         let body = row.get_ref(3)?.as_str()?;
+        if phrase.is_empty() && !terms.iter().all(|term| body.contains(term)) {
+            continue;
+        }
         let mut lines = body.lines().enumerate().peekable();
         while let Some((i, line)) = lines.next() {
             let number = first + i as i64;
@@ -427,8 +479,8 @@ fn related_lines(
                 line,
                 at,
                 terms[0].chars().count(),
-                i == 0 && row.get(4)?,
-                lines.peek().is_none() && row.get(5)?,
+                i == 0 && row.get(5)?,
+                lines.peek().is_none() && row.get(6)?,
             );
             let shown = text.to_ascii_lowercase();
             if !terms.iter().all(|t| shown.contains(t)) {
@@ -702,6 +754,66 @@ mod tests {
                 2
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_chunks_do_not_spend_the_line_limit() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let text = format!("{}needle{}\nneedle", "x".repeat(2700), "x".repeat(3000));
+        let id = append(&mut db, "a", "long", &text)?;
+        for query in ["needle", "ne"] {
+            let rows = lookup(&db, "a", query, Some(id), 2)?;
+            assert_eq!(rows.as_array().unwrap().len(), 2);
+            assert_eq!(rows[0]["line_start"], 1);
+            assert_eq!(rows[1]["line_start"], 2);
+            assert_eq!(rows[1]["text"], "needle");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn related_terms_skip_split_lines_before_limiting() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let id = append(&mut db, "a", "old", "alpha-beta")?;
+        for _ in 0..64 {
+            append(&mut db, "a", "new", "alpha\nbeta")?;
+        }
+        let rows = lookup(&db, "a", "alpha beta", None, 1)?;
+        assert_eq!(rows[0]["source"], id);
+        assert_eq!(rows[0]["match"], "all_terms");
+        Ok(())
+    }
+
+    #[test]
+    fn han_pairs_require_visible_same_line_evidence() -> Result<()> {
+        let mut db = initialize(Connection::open_in_memory()?)?;
+        let text = format!("编译\n失败\n{}编译阶段失败 ERR-IO", "x".repeat(2700));
+        let id = append(&mut db, "a", "log", &text)?;
+        let query = "编译 失败";
+        append(&mut db, "b", "private", query)?;
+        for pair in [query, "ERR 失败"] {
+            let rows = lookup(&db, "a", pair, None, 2)?;
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["source"], id);
+            assert_eq!(rows[0]["line_start"], 3);
+            assert_eq!(rows[0]["match"], "all_terms");
+            assert!(rows[0]["text"].as_str().unwrap().contains("编译阶段失败"));
+        }
+        for miss in [
+            "编译 中断",
+            "编 失败",
+            "IO 失败",
+            "ERR-IO 失败",
+            "编译 编译",
+        ] {
+            assert_eq!(lookup(&db, "a", miss, Some(id), 2)?, json!([]));
+        }
+        let exact = append(&mut db, "a", "exact", query)?;
+        let rows = lookup(&db, "a", query, None, 2)?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["source"], exact);
+        assert!(rows[0].get("match").is_none());
         Ok(())
     }
 

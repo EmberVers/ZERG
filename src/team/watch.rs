@@ -54,10 +54,8 @@ pub(super) fn get(
             if matches!(watch.until, Until::Ready)
                 && reply["status"] == "delivered"
                 && (team.fork.is_none() || reply["stopped"] == true)
-                && let Ok(mut receipt) = super::receipt::get(ctx, &team, bindings)
             {
-                reply["proof"] = receipt["proof"].take();
-                reply["files"] = receipt["files"].take();
+                let _ = super::receipt::attach(ctx, &team, bindings, &mut reply);
             }
             return Ok(reply);
         }

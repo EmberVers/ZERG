@@ -320,18 +320,15 @@ fn preflight(ctx: &Context, team: &Team) -> Result<resources::Lease, &'static st
     if state.usage_file != usage_file(ctx, &team.run_id) {
         return Err("用量路径不匹配，未派工");
     }
-    let names: Vec<_> = team
-        .plan
-        .tasks
-        .iter()
-        .flat_map(|t| t.resources.iter().cloned())
-        .collect();
-    let lease = resources::acquire(ctx, &names)
+    let write_root =
+        validate_forks(ctx, &team.plan).map_err(|_| "计划或工作区写入权限复核失败，未派工")?;
+    let lease = resources::acquire(ctx, &team.plan.tasks, write_root.as_deref())
         .map_err(|_| "无法锁定整组资源，未派工")?
         .ok_or("资源正被其他运行占用，未派工")?;
-    // A new process rechecks the persisted plan under its resource lease.
-    // The same immutable plan goes directly to the driver while the lease is held.
-    validate_forks(ctx, &team.plan).map_err(|_| "计划或工作区写入权限复核失败，未派工")?;
+    // The filesystem may have changed between validation and taking the lease.
+    for task in team.plan.tasks.iter().filter(|t| t.writable) {
+        crate::scope::files(ctx, &task.resources).map_err(|_| "工作区写入路径复核失败，未派工")?;
+    }
     Ok(lease)
 }
 

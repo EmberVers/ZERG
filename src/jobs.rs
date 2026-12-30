@@ -195,7 +195,7 @@ pub fn register(list: &mut Vec<Value>) {
             },
             "max_parallel": {
                 "type": "integer", "minimum": 1, "maximum": 8,
-                "description": "Workers ≤4. Forks match task count."
+                "description": "Workers ≤4. Forks require task count ≤ max_parallel ≤ 4."
             },
             "persistent": {"type": "boolean"},
             "request_id": {"type": "string", "format": "uuid"},
@@ -820,6 +820,27 @@ fn fail_pending(tasks: &mut [Work], error: &anyhow::Error) {
     }
 }
 
+fn fail_launch(work: &mut Work, err: anyhow::Error) {
+    work.status = "failed".into();
+    work.text = clip(&format!("{err:#}"), 450);
+    work.finished_ms = now_ms();
+}
+
+fn worker_lease(
+    ctx: &Context,
+    task: &Task,
+    write_root: Option<&std::path::Path>,
+    work: &mut Work,
+) -> Option<crate::resources::Lease> {
+    match crate::resources::acquire(ctx, std::slice::from_ref(task), write_root) {
+        Ok(lease) => lease,
+        Err(err) => {
+            fail_launch(work, err);
+            None
+        }
+    }
+}
+
 pub fn worker(ctx: &Context, id: &str) -> Result<()> {
     ensure!(enabled("SWARM_ALLOW_RUN"), "disabled");
     let _lock = store::lock(ctx, id)?.context("run already owned")?;
@@ -831,7 +852,7 @@ pub fn worker(ctx: &Context, id: &str) -> Result<()> {
         r.persist(ctx)?;
         return Err(err);
     }
-    let _ = validate(ctx, &r.plan)?;
+    let write_root = validate(ctx, &r.plan)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     r.status = "running".into();
@@ -870,20 +891,18 @@ pub fn worker(ctx: &Context, id: &str) -> Result<()> {
                 if held.len() >= r.plan.max_parallel {
                     break;
                 }
-                if let Some(lease) = crate::resources::acquire(ctx, &r.plan.tasks[i].resources)? {
+                let task = &r.plan.tasks[i];
+                if let Some(lease) = worker_lease(ctx, task, write_root.as_deref(), &mut r.tasks[i])
+                {
                     if store::cancelled(ctx, id)? {
                         break;
                     }
                     // A dependency may have changed the filesystem after preflight.
-                    let task = &r.plan.tasks[i];
                     let dirs = if task.writable {
                         match crate::scope::write_dirs(ctx, &task.resources) {
                             Ok(dirs) => dirs,
                             Err(err) => {
-                                let w = &mut r.tasks[i];
-                                w.status = "failed".into();
-                                w.text = clip(&format!("{err:#}"), 450);
-                                w.finished_ms = now_ms();
+                                fail_launch(&mut r.tasks[i], err);
                                 changed = true;
                                 continue;
                             }
@@ -900,6 +919,9 @@ pub fn worker(ctx: &Context, id: &str) -> Result<()> {
                     held.insert(i, lease);
                     launch(ctx, &mut r, i, tx.clone(), stop.clone(), dirs)?;
                     waiting = Instant::now();
+                } else {
+                    // Busy stays pending. Only a failed acquisition changes this task.
+                    changed |= r.tasks[i].status == "failed";
                 }
             }
         }
@@ -953,6 +975,44 @@ pub fn worker(ctx: &Context, id: &str) -> Result<()> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    #[test]
+    fn lock_io_failure_is_local_and_contention_stays_pending() -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let home = env::temp_dir().join(Uuid::new_v4().to_string());
+        let ctx = Context::new(
+            env!("CARGO_MANIFEST_DIR").as_ref(),
+            Some("lease-test".into()),
+            Some(home.clone()),
+        )?;
+        let mut task: Task = serde_json::from_value(json!({
+            "id":"a", "prompt":"read", "resources":["active"]
+        }))?;
+        let pending = Work {
+            status: "pending".into(),
+            ..Work::default()
+        };
+        let mut active = pending.clone();
+        let held = worker_lease(&ctx, &task, None, &mut active).unwrap();
+        active.status = "running".into();
+        let mut failed = pending.clone();
+        let bad = format!("{:x}.lock", Sha256::digest(b"broken"));
+        std::fs::create_dir(home.join("resources").join(bad))?;
+        task.resources = vec!["broken".into()];
+        assert!(worker_lease(&ctx, &task, None, &mut failed).is_none());
+        assert_eq!(failed.status, "failed");
+        assert!(failed.finished_ms > 0 && !failed.text.is_empty());
+        task.resources = vec!["active".into()];
+        let mut waiting = pending;
+        assert!(worker_lease(&ctx, &task, None, &mut waiting).is_none());
+        assert_eq!(waiting.status, "pending");
+        assert_eq!(waiting.finished_ms, 0);
+        assert_eq!(active.status, "running");
+        drop(held);
+        assert!(worker_lease(&ctx, &task, None, &mut waiting).is_some());
+        Ok(())
+    }
 
     #[test]
     fn worker_prompt_does_not_assume_a_manager() -> Result<()> {

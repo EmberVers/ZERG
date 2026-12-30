@@ -2,7 +2,7 @@
 use super::{Client, Request, Turn, check_policy, trace::Trace, workspace_policy};
 use crate::{
     Context,
-    bridge::{BRIEF_BYTES, TICKET_PREFIX, title, verification_rules},
+    bridge::{BRIEF_BYTES, TICKET_PREFIX, title, validate_briefs, verification_rules},
     jobs::{Plan, Task},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -38,16 +38,7 @@ fn parse_delivery(thread: &str, text: &str) -> Result<Delivery> {
     );
     let mut report: Delivery =
         serde_json::from_str(text).map_err(|_| anyhow::anyhow!("invalid fork report"))?;
-    for field in [&report.summary, &report.evidence] {
-        ensure!(
-            !field.trim().is_empty()
-                && field.len() <= BRIEF_BYTES
-                && !field.to_ascii_lowercase().contains(TICKET_PREFIX)
-                && !field.contains("```")
-                && !field.contains("~~~"),
-            "invalid fork brief"
-        );
-    }
+    validate_briefs(&report.summary, &report.evidence)?;
     report.thread_id = thread.to_owned();
     Ok(report)
 }

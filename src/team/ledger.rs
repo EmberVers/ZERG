@@ -186,12 +186,30 @@ pub(super) fn rework_source(ctx: &Context, run_id: &str) -> Result<(Team, bool)>
     Ok((team, reserved))
 }
 
-// The hook reads only the projection committed alongside each snapshot.
-fn latest(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut stmt = db.prepare(
-        "SELECT run_id,status,completed,total,ready FROM teams
-         WHERE owner=?1 ORDER BY seq DESC LIMIT 3",
-    )?;
+pub(crate) enum History {
+    Recent,
+    Hook,
+}
+
+// Read only the projection committed alongside each snapshot. A blocked team
+// remains a fallback only while it is in the owner's recent history.
+fn latest(db: &Connection, owner: &str, history: History) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(match history {
+        History::Recent => {
+            "SELECT run_id,status,completed,total,ready FROM teams
+             WHERE owner=?1 ORDER BY seq DESC LIMIT 3"
+        }
+        History::Hook => {
+            "SELECT run_id,status,completed,total,ready FROM teams
+             WHERE owner=?1 AND (
+                 status IN ('delivered','running','issued','pending')
+                 OR (status='blocked' AND seq IN (
+                     SELECT seq FROM teams WHERE owner=?1 ORDER BY seq DESC LIMIT 3
+                 ))
+             )
+             ORDER BY status IN ('delivered','running') DESC, status='blocked', seq DESC LIMIT 1"
+        }
+    })?;
     stmt.query_map([owner], |row| {
         Ok(json!({
             "run_id": row.get::<_, String>(0)?,
@@ -204,14 +222,14 @@ fn latest(db: &Connection, owner: &str) -> rusqlite::Result<Vec<Value>> {
     .collect()
 }
 
-pub(super) fn recent(ctx: &Context) -> Result<Vec<Value>> {
+pub(crate) fn recent(ctx: &Context, history: History) -> Result<Vec<Value>> {
     let path = ctx.data.join(DATABASE);
     if !path.is_file() {
         return Ok(Vec::new());
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::ZERO)?;
-    match latest(&db, &ctx.session) {
+    match latest(&db, &ctx.session, history) {
         Err(e)
             if matches!(
                 e.sqlite_error_code(),
@@ -270,8 +288,45 @@ mod tests {
                 "run_id":id, "status":"running", "completed":1, "total":2, "ready_to_build":false
             })
         });
-        assert_eq!(latest(&db, "a")?, expected);
-        assert!(latest(&db, "unknown")?.is_empty());
+        assert_eq!(latest(&db, "a", History::Recent)?, expected);
+        assert!(latest(&db, "unknown", History::Recent)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn hook_finds_open_work_beyond_recent_history_without_reviving_old_blocks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        initialize(&db)?;
+        db.execute_batch(
+            "INSERT INTO teams(run_id,owner,status,completed,total,ready,body) VALUES
+             ('old','a','blocked',0,1,0,'private'),
+             ('work','a','delivered',1,1,1,'private'),
+             ('done','a','accepted',1,1,0,'private'),
+             ('stop','a','cancelled',0,1,0,'private'),
+             ('last','a','accepted',1,1,0,'private'),
+             ('other','b','running',0,1,0,'private');",
+        )?;
+        let hook = || latest(&db, "a", History::Hook);
+        let recent = latest(&db, "a", History::Recent)?;
+        assert_eq!(recent.len(), 3);
+        assert_eq!(recent[0]["run_id"], "last");
+        assert_eq!(hook()?[0]["run_id"], "work");
+        db.execute("UPDATE teams SET status='blocked' WHERE run_id='last'", [])?;
+        db.execute(
+            "UPDATE teams SET status='running',completed=0,ready=0 WHERE run_id='work'",
+            [],
+        )?;
+        assert_eq!(hook()?[0]["run_id"], "work");
+        db.execute(
+            "UPDATE teams SET status='cancelled' WHERE run_id='work'",
+            [],
+        )?;
+        assert_eq!(hook()?[0]["run_id"], "last");
+        db.execute(
+            "UPDATE teams SET status='cancelled' WHERE run_id='last'",
+            [],
+        )?;
+        assert!(hook()?.is_empty());
         Ok(())
     }
 

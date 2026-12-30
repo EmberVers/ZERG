@@ -22,17 +22,19 @@ fn check_brief(field: &str, text: &str) -> Result<()> {
         r#""ticket":"#,
         super::TICKET_PREFIX,
     ];
-    let indented = text.split(['\r', '\n']).any(|line| {
-        (line.starts_with("    ") || line.starts_with('\t')) && !line.trim().is_empty()
-    });
     let has_control = text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
     ensure!(
-        !indented && !has_control && !pasted.iter().any(|marker| lower.contains(*marker)),
+        !has_control && !pasted.iter().any(|marker| lower.contains(*marker)),
         "{field} requires a plain-text brief without source blocks, logs or tickets"
     );
     Ok(())
+}
+
+pub(crate) fn validate_briefs(summary: &str, evidence: &str) -> Result<()> {
+    check_brief("summary", summary)?;
+    check_brief("evidence", evidence)
 }
 
 pub fn validate_delivery(
@@ -42,8 +44,7 @@ pub fn validate_delivery(
     summary: &str,
     evidence: &str,
 ) -> Result<()> {
-    check_brief("summary", summary)?;
-    check_brief("evidence", evidence)?;
+    validate_briefs(summary, evidence)?;
     if blocked || !task.writable {
         return Ok(());
     }
@@ -72,14 +73,15 @@ mod tests {
     fn brief_counts_raw_bytes_and_does_not_echo_rejected_text() {
         let limit = "证".repeat(BRIEF_BYTES / 3);
         check_brief("summary", &limit).unwrap();
-        check_brief("evidence", "已复核\r\n    ").unwrap();
+        check_brief("evidence", "已复核\r\n    普通说明\n\t补充依据").unwrap();
         let over = limit + " ";
         for value in [
             "  \n",
             &over,
             "```rs\nprivate\n```",
             "~~~",
-            "    private",
+            "    *** Begin Patch\nprivate",
+            "\tdiff --git private",
             "<PRE>private",
             r#"{"action":"claim","ticket":"private"}"#,
             "票据 zerg-claim-private",

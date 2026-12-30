@@ -10,6 +10,7 @@ mod watch;
 use crate::{Context, bridge, jobs::Plan};
 use anyhow::{Context as _, Result, bail, ensure};
 pub(crate) use forks::rework_prompt;
+pub(crate) use ledger::{History, recent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -272,10 +273,6 @@ pub fn create(
     })
 }
 
-pub fn recent(ctx: &Context) -> Result<Vec<Value>> {
-    ledger::recent(ctx)
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -319,8 +316,7 @@ enum Action {
 }
 
 impl Action {
-    // Only gate public requests. A verified receipt uses apply internally to
-    // commit acceptance under the ledger lock, without resubmitting its proof.
+    // Only gate public requests. Proof verification runs before acceptance.
     fn check_role(&self, is_manager: impl FnOnce() -> Result<bool>) -> Result<()> {
         let reason = match self {
             Self::Claim { .. } | Self::Report { .. } => "总管不能代替模块负责人认领或交付任务",
@@ -380,7 +376,11 @@ pub fn call(ctx: &Context, mut args: Value) -> Result<Value> {
             }
             return watch::get(ctx, team, &bindings, until, timeout_ms, cursor);
         }
-        Action::Receipt { bindings } => return receipt::get(ctx, &team, &bindings),
+        Action::Receipt { bindings } => {
+            let mut reply = team.view();
+            receipt::attach(ctx, &team, &bindings, &mut reply)?;
+            return Ok(reply);
+        }
         Action::Accept {
             evidence,
             proof: Some(proof),
@@ -646,6 +646,22 @@ impl Team {
         (ticket, prompt)
     }
 
+    // Both callers verify ownership under the ledger lock before recording acceptance.
+    fn record_acceptance(&mut self, mut evidence: String, proof: Option<&str>) -> Result<()> {
+        ensure!(self.ready(), "须等全部任务交付后再统一验收");
+        ensure!(
+            !evidence.trim().is_empty() && evidence.len() <= bridge::BRIEF_BYTES,
+            "验收证据须为 1..600 字节"
+        );
+        // Preserve the full caller allowance and the original ledger format.
+        if let Some(proof) = proof {
+            evidence.push_str("\nproof=");
+            evidence.push_str(proof);
+        }
+        self.outcome = Some(Outcome::Accepted { evidence });
+        Ok(())
+    }
+
     fn apply(&mut self, session: &str, action: Action) -> Result<Value> {
         if !matches!(action, Action::Claim { .. } | Action::Report { .. }) {
             ensure!(session == self.owner, "仅计划创建者可以执行此操作");
@@ -702,14 +718,7 @@ impl Team {
             Action::Accept {
                 evidence,
                 proof: None,
-            } => {
-                ensure!(self.ready(), "须等全部任务交付后再统一验收");
-                ensure!(
-                    !evidence.trim().is_empty() && evidence.len() <= bridge::BRIEF_BYTES,
-                    "验收证据须为 1..600 字节"
-                );
-                self.outcome = Some(Outcome::Accepted { evidence });
-            }
+            } => self.record_acceptance(evidence, None)?,
             Action::Cancel {} => self.outcome = Some(Outcome::Cancelled),
         }
         Ok(self.view())

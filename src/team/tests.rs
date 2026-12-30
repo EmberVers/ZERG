@@ -238,6 +238,7 @@ fn sidebar_ready_watch_reuses_receipt_only_for_current_revision() -> Result<()> 
         assert_actions(response, "review", &["none"]);
     }
     assert_eq!(ready["proof"], receipt["proof"]);
+    assert_eq!(ready["tasks"], receipt["tasks"]);
     assert_eq!(ready["files"], json!([]));
 
     ledger::update(&ctx, &run_id, |team| {
@@ -252,20 +253,24 @@ fn sidebar_ready_watch_reuses_receipt_only_for_current_revision() -> Result<()> 
     assert_eq!(stale["tasks"], ready["tasks"]);
     assert!(stale.get("proof").is_none() && stale.get("files").is_none());
 
+    let brief = "x".repeat(bridge::BRIEF_BYTES);
     let accept = |proof: &Value| {
         call(
             &ctx,
-            json!({"action":"accept","run_id":run_id,"evidence":"checked","proof":proof}),
+            json!({"action":"accept","run_id":run_id,"evidence":brief,"proof":proof}),
         )
     };
-    assert!(
-        accept(&ready["proof"])
-            .unwrap_err()
-            .to_string()
-            .contains("已变更")
-    );
+    let error = accept(&ready["proof"]).unwrap_err().to_string();
+    assert!(error.contains("已变更") && !error.contains("构建"));
     let fresh = call(&ctx, watch)?;
-    assert_eq!(accept(&fresh["proof"])?["status"], "accepted");
+    let accepted = accept(&fresh["proof"])?;
+    assert_eq!(accepted["status"], "accepted");
+    assert!(accepted.get("tasks").is_none());
+    let Some(Outcome::Accepted { evidence }) = ledger::load(&ctx, &run_id)?.outcome else {
+        panic!("missing acceptance");
+    };
+    let proof = fresh["proof"].as_str().unwrap();
+    assert_eq!(evidence, format!("{brief}\nproof={proof}"));
     Ok(())
 }
 

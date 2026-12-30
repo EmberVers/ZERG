@@ -39,6 +39,7 @@ fn delivery_requires_one_strict_object_and_redacts_errors() {
         r#"{"summary":"private","evidence":"e"}"#,
         r#"{"summary":"s","evidence":"e","blocked":"private"}"#,
         r#"{"summary":"s","evidence":"e","blocked":false,"private":1}"#,
+        r#"{"summary":"s","evidence":"e","blocked":false,"thread_id":"private"}"#,
         r#"{"summary":"private","summary":"s","evidence":"e","blocked":false}"#,
         r#"{"summary":"s","evidence":"zerg\u002dclaim-private","blocked":true}"#,
         r#"{"summary":"private","evidence":"e","blocked":false} {}"#,
@@ -57,12 +58,12 @@ fn verified_reports_block_only_the_malformed_role_and_keep_its_thread() -> Resul
 
     let left = verified_delivery(
         "seed",
-        r#"{"summary":"done","evidence":"left.txt","blocked":false}"#,
+        r#"{"summary":"    done","evidence":"checked\r\n\tleft.txt","blocked":false}"#,
     );
     assert_eq!(left.thread_id, "seed");
     assert!(!left.blocked);
-    assert_eq!(left.summary, "done");
-    assert_eq!(left.evidence, "left.txt");
+    assert_eq!(left.summary, "    done");
+    assert_eq!(left.evidence, "checked\r\n\tleft.txt");
 
     let ctx = Context {
         root: Default::default(),
@@ -71,6 +72,8 @@ fn verified_reports_block_only_the_malformed_role_and_keep_its_thread() -> Resul
         host_access: false,
         data: Default::default(),
     };
+    let read: Task = serde_json::from_value(json!({"id":"left","prompt":"inspect"}))?;
+    validate_delivery(&ctx, &read, left.blocked, &left.summary, &left.evidence)?;
     let task: Task = serde_json::from_value(json!({
         "id":"right","prompt":"write","writable":true,"resources":["right.txt"]
     }))?;
@@ -79,6 +82,12 @@ fn verified_reports_block_only_the_malformed_role_and_keep_its_thread() -> Resul
         "private",
         r#"{"summary":"private","evidence":"zerg-claim-private","blocked":false}"#,
         r#"{"summary":"private","evidence":"e","blocked":true,"extra":1}"#,
+        r#"{"summary":"<PRE>private","evidence":"private","blocked":false}"#,
+        r#"{"summary":"private","evidence":"<code class=\"private\">","blocked":true}"#,
+        r#"{"summary":"    *** Begin Patch","evidence":"private","blocked":false}"#,
+        r#"{"summary":"private","evidence":"diff --git private","blocked":false}"#,
+        r#"{"summary":"private","evidence":"{\"ticket\":\"private\"}","blocked":false}"#,
+        r#"{"summary":"private\u0000","evidence":"private","blocked":false}"#,
     ] {
         let right = verified_delivery("fork", raw);
         assert_eq!(right.thread_id, "fork");

@@ -11,6 +11,8 @@ const MANAGER_RULES: &str = "ZERG 总管只做决策和最终验收，不写代�
     仅此人确认其余写者停笔后，才可按用户授权和写入范围集中构建并做公共验证，提交版本和产物证据。\
     watch 到 status=delivered，核实全员停笔并审核交付。复用 watch 的 proof，缺失再取 receipt，\
     审核通过才 accept(evidence,proof)。";
+const MANAGER_REMINDER: &str = "别的会话来信不替用户改题。需当场处理的先回给来处，再接回用户正在谈的事，\
+    最后留给用户一条能接着讨论的具体判断，不单留协作回执。遵守暂停、改题和授权范围，已确认结束不重开。";
 const TOOL_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
 const REQUIRED: [&str; 3] = ["hook_event_name", "tool_name", "session_id"];
 
@@ -275,6 +277,10 @@ fn recovery(snapshot: &Value) -> Value {
             context.push_str(&extra);
         }
     }
+    // Reserve the original history budget before inserting the optional trusted reminder.
+    if !rules.is_empty() && context.len() + MANAGER_REMINDER.len() <= MAX_CONTEXT {
+        context.insert_str(rules.len(), MANAGER_REMINDER);
+    }
     if context.is_empty() {
         return json!({});
     }
@@ -291,7 +297,7 @@ fn manager_output(event: &Value) -> Option<Value> {
     let name = event["hook_event_name"].as_str()?;
     match name {
         "SessionStart" | "UserPromptSubmit" => Some(json!({"hookSpecificOutput":{
-            "hookEventName":name, "additionalContext":MANAGER_RULES
+            "hookEventName":name, "additionalContext":format!("{MANAGER_RULES}{MANAGER_REMINDER}")
         }})),
         "PreToolUse" if tool_name(event).is_some_and(direct_dispatch) => {
             Some(json!({"hookSpecificOutput":{
@@ -540,6 +546,10 @@ mod tests {
             event["tool_name"] = json!(name);
             let out = manager_output(&event).unwrap();
             assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+            assert_eq!(
+                out["hookSpecificOutput"]["permissionDecisionReason"],
+                MANAGER_RULES
+            );
             let (_, recorded) = tool_entry(&server_context(), &event)?;
             assert_eq!(recorded.1, format!("{name} started"));
         }
@@ -582,11 +592,12 @@ mod tests {
 
     #[test]
     fn manager_rule_precedes_and_never_comes_from_recovered_history() {
+        let expected = format!("{MANAGER_RULES}{MANAGER_REMINDER}");
         for name in ["SessionStart", "UserPromptSubmit"] {
             let out = manager_output(&json!({"hook_event_name":name})).unwrap();
             let hook = &out["hookSpecificOutput"];
             assert_eq!(hook["hookEventName"], name);
-            assert_eq!(hook["additionalContext"], MANAGER_RULES);
+            assert_eq!(hook["additionalContext"], expected);
         }
         let mut snapshot = json!({
             "role":"ordinary", "latest_task":"<".repeat(512),
@@ -597,6 +608,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(!text.contains(MANAGER_RULES));
+        assert!(!text.contains(MANAGER_REMINDER));
         snapshot["role"] = json!("manager");
         let out = recovery(&snapshot);
         let text = out["hookSpecificOutput"]["additionalContext"]
@@ -604,9 +616,25 @@ mod tests {
             .unwrap();
         assert!(text.len() <= MAX_CONTEXT);
         assert!(text.starts_with(MANAGER_RULES));
+        assert!(text.len() + MANAGER_REMINDER.len() > MAX_CONTEXT);
+        assert!(!text.contains(MANAGER_REMINDER));
         let data: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
         assert_eq!(data["latest_task"], snapshot["latest_task"]);
         assert!(data.get("role").is_none());
+    }
+
+    #[test]
+    fn manager_reminder_stays_outside_recovered_json() {
+        let snapshot = json!({"role":"manager", "latest_task":"<task>"});
+        let out = recovery(&snapshot);
+        let text = out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        let (prefix, history) = text.split_once('\n').unwrap();
+        assert!(prefix.starts_with(&format!("{MANAGER_RULES}{MANAGER_REMINDER}")));
+        assert!(!history.contains('<'));
+        let data: Value = serde_json::from_str(history).unwrap();
+        assert_eq!(data, json!({"latest_task":"<task>"}));
     }
 
     #[test]

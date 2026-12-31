@@ -62,6 +62,200 @@ fn expected() -> [(String, usize); 2] {
     [("seed".into(), 1), ("fork".into(), 1)]
 }
 
+fn bind_single(t: &mut Trace) -> Result<()> {
+    t.bind("seed", "left", Some("first"), None, "model", "high")
+}
+
+fn idle_seed() -> Value {
+    json!({"id":"seed","ephemeral":false,"status":{"type":"idle"}})
+}
+
+#[test]
+fn single_registration_requires_a_clean_root_and_excludes_setup() -> Result<()> {
+    let (mut t, _) = fresh()?;
+    assert!(bind_single(&mut t).is_err());
+    assert!(t.start_single("").is_err());
+    t.observe("thread/name/updated", &json!({"threadId":"seed"}))?;
+    assert!(t.start_single("fork").is_err());
+    t.start_single("seed")?;
+    assert!(t.start_single("seed").is_err());
+    assert!(
+        t.bind("seed", "setup", None, None, "model", "high")
+            .is_err()
+    );
+    for (id, parent) in [
+        ("fork", None),
+        ("fork", Some("seed")),
+        ("seed", Some("seed")),
+    ] {
+        assert!(
+            t.bind(id, "right", Some("second"), parent, "model", "high")
+                .is_err()
+        );
+    }
+    bind_single(&mut t)?;
+    assert!(
+        t.bind("seed", "right", Some("second"), None, "model", "high")
+            .is_err()
+    );
+
+    let (mut t, _) = fresh()?;
+    t.observe(
+        "thread/status/changed",
+        &json!({"threadId":"seed","status":{"type":"active"}}),
+    )?;
+    assert!(t.start_single("seed").is_err());
+    let (mut t, _) = fresh()?;
+    state(&mut t, COMMON, "inProgress")?;
+    finish(&mut t, COMMON)?;
+    assert!(t.start_single("seed").is_err());
+    t.bind("seed", "setup", None, None, "model", "high")?;
+    assert!(t.start_single("seed").is_err());
+    Ok(())
+}
+
+#[test]
+fn single_early_turn_requires_identity_and_records_only_real_evidence() -> Result<()> {
+    let (mut t, path) = fresh()?;
+    let roots = ["seed".to_owned()];
+    let plan = [("seed".to_owned(), 0)];
+    t.observe("thread/started", &json!({"thread":{"id":"seed"}}))?;
+    t.start_single("seed")?;
+    assert!(t.can_archive(&roots, "seed")); // Clean root if dispatch never starts.
+    assert!(t.verify(&plan).is_err());
+    state(&mut t, FIRST, "inProgress")?;
+    finish(&mut t, FIRST)?;
+    assert!(!t.can_archive(&roots, "seed")); // Unacknowledged start.
+    bind_single(&mut t)?;
+    assert!(t.verify(&plan).is_err());
+    assert!(!t.can_archive(&roots, "seed"));
+    assert!(t.archived("seed").is_err());
+    t.identify("seed", &idle_seed())?;
+    t.verify(&plan)?;
+    assert!(t.verify(&[("seed".into(), 1)]).is_err());
+    assert!(t.verify(&[("fork".into(), 0)]).is_err());
+    assert!(t.verify(&[("seed".into(), 0), ("fork".into(), 0)]).is_err());
+    assert!(!t.can_archive(&["seed".into(), "fork".into()], "seed"));
+    assert!(!t.can_archive(&["fork".into()], "fork"));
+    assert!(!t.can_archive(&roots, "fork"));
+    assert!(t.can_archive(&roots, "seed"));
+    t.archived("seed")?;
+    t.verify(&plan)?;
+    assert!(!t.can_archive(&roots, "seed"));
+    assert!(t.archived("seed").is_err());
+    assert!(state(&mut t, COMMON, "inProgress").is_err());
+    drop(t);
+
+    let raw = fs::read_to_string(path)?;
+    assert!(!raw.contains(PRIVATE));
+    let rows = raw
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let events: Vec<_> = rows.iter().map(|r| r["event"].as_str().unwrap()).collect();
+    assert_eq!(
+        events,
+        ["started", "usage", "ended", "bound", "identity", "archived"]
+    );
+    assert!(rows.iter().all(|r| r["thread"] == "seed"));
+    assert!(rows[..4].iter().all(|r| r["turn"] == "left"));
+    assert_eq!(rows[1]["last"]["totalTokens"], 13);
+    assert_eq!(rows[3]["task"], "first");
+    assert_eq!(rows[3]["parent"], Value::Null);
+    assert_eq!(rows[3]["ephemeral"], false);
+    Ok(())
+}
+
+#[test]
+fn single_cleanup_does_not_certify_failed_or_unmeasured_work() -> Result<()> {
+    let plan = [("seed".to_owned(), 0)];
+    let roots = ["seed".to_owned()];
+    for status in ["completed", "failed"] {
+        let (mut t, _) = fresh()?;
+        t.start_single("seed")?;
+        bind_single(&mut t)?;
+        state(&mut t, FIRST, "inProgress")?;
+        assert!(!t.can_archive(&roots, "seed"));
+        if status == "failed" {
+            t.observe("thread/tokenUsage/updated", &usage(FIRST))?;
+        }
+        state(&mut t, FIRST, status)?;
+        assert!(!t.can_archive(&roots, "seed"));
+        t.identify("seed", &idle_seed())?;
+        assert!(t.verify(&plan).is_err());
+        assert!(t.can_archive(&roots, "seed"));
+        t.archived("seed")?;
+        assert!(t.verify(&plan).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn single_rejects_children_foreign_roots_and_extra_turns_even_when_idle() -> Result<()> {
+    for unexpected in [CHILD, SECOND, COMMON, ("seed", "other", "left")] {
+        let (mut t, _) = fresh()?;
+        t.start_single("seed")?;
+        bind_single(&mut t)?;
+        state(&mut t, FIRST, "inProgress")?;
+        finish(&mut t, FIRST)?;
+        state(&mut t, unexpected, "inProgress")?;
+        finish(&mut t, unexpected)?;
+        t.identify("seed", &idle_seed())?;
+        if unexpected == CHILD {
+            assert_eq!(t.children(), ["one"]);
+            assert!(t.identify("one", &child("one", "seed", false)).is_err());
+            assert!(t.verify(&[("seed".into(), 1)]).is_err());
+            assert!(!t.can_archive(&["seed".into()], "one"));
+        } else {
+            assert!(t.children().is_empty());
+        }
+        assert!(t.verify(&[("seed".into(), 0)]).is_err());
+        assert!(!t.can_archive(&["seed".into()], "seed"));
+        assert!(t.archived("seed").is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn single_preserves_settings_origin_and_idle_checks() -> Result<()> {
+    let (mut t, _) = fresh()?;
+    t.start_single("seed")?;
+    bind_single(&mut t)?;
+    state(&mut t, FIRST, "inProgress")?;
+    finish(&mut t, FIRST)?;
+    for (key, wrong) in [
+        ("ephemeral", json!(true)),
+        ("forkedFromId", json!("foreign")),
+        ("parentThreadId", json!("foreign")),
+    ] {
+        let mut view = idle_seed();
+        view[key] = wrong;
+        assert!(t.identify("seed", &view).is_err());
+    }
+    for (model, effort) in [("other", "high"), ("model", "low"), ("model", "high")] {
+        t.observe(
+            "thread/settings/updated",
+            &json!({"threadId":"seed","threadSettings":{"model":model,"effort":effort}}),
+        )?;
+        assert_eq!(
+            t.identify("seed", &idle_seed()).is_ok(),
+            model == "model" && effort == "high"
+        );
+    }
+    t.verify(&[("seed".into(), 0)])?;
+    for status in ["active", "idle"] {
+        t.observe(
+            "thread/status/changed",
+            &json!({"threadId":"seed","status":{"type":status}}),
+        )?;
+        assert!(t.verify(&[("seed".into(), 0)]).is_err());
+        assert!(!t.can_archive(&["seed".into()], "seed"));
+    }
+    t.identify("seed", &idle_seed())?;
+    t.verify(&[("seed".into(), 0)])?;
+    Ok(())
+}
+
 // The setup completes before its RPC returns. The two jobs then interleave.
 fn jobs(t: &mut Trace) -> Result<()> {
     state(t, COMMON, "inProgress")?;

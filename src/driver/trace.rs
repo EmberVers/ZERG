@@ -1,5 +1,5 @@
 //! Evidence from a dedicated fork host. RPC replies can trail the notifications
-//! for the very turn they bind, and the seed runs two different turns.
+//! for the very turn they bind. Only a shared setup gives the seed two turns.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -34,9 +34,28 @@ struct Role {
     effort: String,
 }
 
+enum Launch {
+    Pending,
+    Single(String),
+    Setup { seed: String, turn: String },
+}
+
+impl Launch {
+    fn seed(&self) -> Option<&str> {
+        match self {
+            Self::Pending => None,
+            Self::Single(seed) | Self::Setup { seed, .. } => Some(seed),
+        }
+    }
+
+    fn is_setup(&self, thread: &str, key: &str) -> bool {
+        matches!(self, Self::Setup { seed, turn } if seed == thread && turn == key)
+    }
+}
+
 pub(super) struct Trace {
     file: File,
-    seed: Option<(String, String)>,
+    launch: Launch,
     roles: BTreeMap<String, Role>,
     threads: BTreeMap<String, Thread>,
 }
@@ -88,7 +107,7 @@ impl Trace {
     pub(super) fn new(path: &Path) -> Result<Self> {
         Ok(Self {
             file: File::create_new(path)?,
-            seed: None,
+            launch: Launch::Pending,
             roles: BTreeMap::new(),
             threads: BTreeMap::new(),
         })
@@ -181,6 +200,22 @@ impl Trace {
         }
     }
 
+    // Register before turn/start. Never infer a single role from a missing
+    // setup reply, or let earlier activity become part of the private turn.
+    pub(super) fn start_single(&mut self, thread: &str) -> Result<()> {
+        label(thread)?;
+        ensure!(
+            matches!(self.launch, Launch::Pending)
+                && self.roles.is_empty()
+                && self.threads.iter().all(|(id, state)| {
+                    id == thread && !state.active && !state.archived && state.turns.is_empty()
+                }),
+            "unexpected single fork launch"
+        );
+        self.launch = Launch::Single(thread.into());
+        Ok(())
+    }
+
     pub(super) fn bind(
         &mut self,
         thread: &str,
@@ -195,11 +230,19 @@ impl Trace {
         }
         if let Some(task) = task {
             label(task)?;
-            let (seed, setup) = self.seed.as_ref().context("missing fork setup")?;
+            match &self.launch {
+                Launch::Pending => anyhow::bail!("missing fork setup"),
+                Launch::Single(seed) => ensure!(
+                    thread == seed && parent.is_none() && self.roles.is_empty(),
+                    "unexpected single fork binding"
+                ),
+                Launch::Setup { seed, turn: setup } => ensure!(
+                    parent == (thread != seed).then_some(seed.as_str()) && turn != setup,
+                    "unexpected fork role binding"
+                ),
+            }
             ensure!(
-                parent == (thread != seed).then_some(seed.as_str())
-                    && turn != setup
-                    && !self.roles.contains_key(thread)
+                !self.roles.contains_key(thread)
                     && self
                         .roles
                         .values()
@@ -218,10 +261,13 @@ impl Trace {
             );
         } else {
             ensure!(
-                self.seed.is_none() && parent.is_none(),
+                matches!(self.launch, Launch::Pending) && parent.is_none(),
                 "unexpected fork setup"
             );
-            self.seed = Some((thread.into(), turn.into()));
+            self.launch = Launch::Setup {
+                seed: thread.into(),
+                turn: turn.into(),
+            };
         }
         let state = self.threads.entry(thread.into()).or_default();
         state.owner = None;
@@ -243,7 +289,7 @@ impl Trace {
             .iter()
             .filter(|(id, state)| {
                 !self.roles.contains_key(*id)
-                    && !self.seed.as_ref().is_some_and(|(seed, _)| seed == *id)
+                    && self.launch.seed() != Some(id.as_str())
                     && state
                         .turns
                         .iter()
@@ -266,10 +312,13 @@ impl Trace {
         let Some(seed) = roots.first() else {
             return false;
         };
-        if self.active() || self.seed.as_ref().is_some_and(|(id, _)| id != seed) {
+        if self.active() || self.launch.seed().is_some_and(|id| id != seed) {
             return false;
         }
         let archiving_seed = target == seed.as_str();
+        if matches!(self.launch, Launch::Single(_)) && (!archiving_seed || roots.len() != 1) {
+            return false;
+        }
         if !archiving_seed
             && self
                 .threads
@@ -288,10 +337,7 @@ impl Trace {
                     && state.turns.iter().all(|(key, turn)| {
                         turn.root.as_ref() == Some(key)
                             && (role.is_some_and(|r| &r.turn == key)
-                                || self
-                                    .seed
-                                    .as_ref()
-                                    .is_some_and(|(id, setup)| id == thread && setup == key))
+                                || self.launch.is_setup(thread, key))
                     });
             }
             let Some(owner) = &state.owner else {
@@ -335,6 +381,10 @@ impl Trace {
             );
             (thread, role, role.parent.as_deref())
         } else {
+            ensure!(
+                !matches!(self.launch, Launch::Single(_)),
+                "unexpected single fork child"
+            );
             let parent = id(&view["parentThreadId"])?;
             let role = self.roles.get(parent).context("unknown fork parent")?;
             let spawn = &view["source"]["subAgent"]["thread_spawn"];
@@ -372,7 +422,13 @@ impl Trace {
     }
 
     pub(super) fn verify(&self, expected: &[(String, usize)]) -> Result<()> {
-        let (seed, setup) = self.seed.as_ref().context("missing fork setup")?;
+        let seed = self.launch.seed().context("missing fork setup")?;
+        if matches!(self.launch, Launch::Single(_)) {
+            ensure!(
+                matches!(expected, [(id, 0)] if id == seed) && self.threads.len() == 1,
+                "single fork plan mismatch"
+            );
+        }
         ensure!(
             !self.active() && self.roles.contains_key(seed),
             "incomplete fork roles"
@@ -397,7 +453,7 @@ impl Trace {
                 );
                 if let Some(role) = self.roles.get(thread) {
                     ensure!(
-                        (key == &role.turn || (thread == seed && key == setup))
+                        (key == &role.turn || self.launch.is_setup(thread, key))
                             && t.root.as_ref() == Some(key),
                         "unexpected fork root turn"
                     );
@@ -413,13 +469,19 @@ impl Trace {
     }
 
     pub(super) fn archived(&mut self, thread: &str) -> Result<()> {
+        if let Launch::Single(seed) = &self.launch {
+            ensure!(
+                self.can_archive(std::slice::from_ref(seed), thread),
+                "unexpected single fork archive"
+            );
+        }
         let state = self
             .threads
             .get_mut(thread)
             .context("unobserved fork archive")?;
         let owner = state.owner.as_ref().context("unverified fork archive")?;
         ensure!(
-            !state.archived && self.seed.as_ref().is_some_and(|(seed, _)| seed == owner),
+            !state.archived && self.launch.seed() == Some(owner.as_str()),
             "unexpected fork archive"
         );
         state.archived = true;

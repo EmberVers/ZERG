@@ -161,7 +161,73 @@ fn only_private_turn_assigns_the_role_and_files() {
 }
 
 #[test]
-fn single_role_tools_are_allowed_only_after_setup() {
+fn only_one_role_without_children_skips_setup() {
+    let mut plan: Plan = serde_json::from_value(json!({"tasks":[
+        {"id":"job","prompt":"work"}
+    ]}))
+    .unwrap();
+    let name = "🧩 项目 | job";
+    let intent = "  shared-intent\nsecond line  ";
+    for writable in [false, true] {
+        plan.tasks[0].writable = writable;
+        if writable {
+            plan.tasks[0].resources.push("src/one.rs".into());
+        }
+        assert!(single_role(&plan, &[0]));
+        assert!(!single_role(&plan, &[]));
+        assert!(!single_role(&plan, &[1]));
+        assert!(!single_role(&plan, &[0, 0]));
+        let task = &plan.tasks[0];
+        let input = single_input(name, intent, task);
+        let body = format!("{intent}\n{}", task_prompt(task, 0));
+        assert_eq!(
+            input,
+            json!([{"type":"text","text":name},{"type":"text","text":body}])
+        );
+        assert!(!body.contains("READY"));
+    }
+    plan.tasks.push(plan.tasks[0].clone());
+    assert!(!single_role(&plan, &[0]));
+    assert!(!single_role(&plan, &[0, 0]));
+}
+
+#[test]
+fn direct_dispatch_allows_tools_only_after_preparation() {
+    let shared = Dispatch::Shared {
+        setup_turn: "setup".into(),
+    };
+    for method in ["item/started", "item/completed", "turn/completed"] {
+        let item = json!({"type":"commandExecution"});
+        let event = json!({"turnId":"setup","item":item,"turn":{"id":"setup","items":[item]}});
+        assert!(Dispatch::Preparing.check_items(method, &event).is_err());
+        assert!(shared.check_items(method, &event).is_err());
+        Dispatch::Single.check_items(method, &event).unwrap();
+    }
+}
+
+#[test]
+fn cleanup_identifies_bound_roles_but_never_setup_or_unbound_roots() {
+    let shared = Dispatch::Shared {
+        setup_turn: "setup".into(),
+    };
+    let mut bound = HashSet::new();
+    assert!(!Dispatch::Single.role_bound("seed", &bound));
+    bound.insert(("seed".into(), "work".into()));
+    assert!(Dispatch::Single.role_bound("seed", &bound));
+    assert!(!Dispatch::Single.role_bound("other", &bound));
+    bound.clear();
+    bound.insert(("seed".into(), "setup".into()));
+    assert!(!Dispatch::Preparing.role_bound("seed", &bound));
+    assert!(!shared.role_bound("seed", &bound));
+    bound.insert(("fork".into(), "other-work".into()));
+    assert!(shared.role_bound("fork", &bound));
+    assert!(!shared.role_bound("seed", &bound));
+    bound.insert(("seed".into(), "work".into()));
+    assert!(shared.role_bound("seed", &bound));
+}
+
+#[test]
+fn shared_dispatch_still_guards_late_setup_items() {
     for method in ["item/started", "item/completed"] {
         let mut p = json!({"turnId":"setup","item":{"type":"agentMessage"}});
         check_setup_items(None, method, &p).unwrap();

@@ -63,6 +63,15 @@ fn seed_input(name: &str, intent: &str) -> Value {
     json!([{"type":"text","text":name},{"type":"text","text":prompt}])
 }
 
+fn single_role(plan: &Plan, counts: &[usize]) -> bool {
+    plan.tasks.len() == 1 && counts == [0]
+}
+
+fn single_input(name: &str, intent: &str, task: &Task) -> Value {
+    let prompt = format!("{intent}\n{}", task_prompt(task, 0));
+    json!([{"type":"text","text":name},{"type":"text","text":prompt}])
+}
+
 fn task_prompt(task: &Task, count: usize) -> String {
     let scope = if task.writable {
         "仅可独占写入清单中的项目相对文件，保留他人修改。交付文件须安全、非空。补丁失败须同轮同路径重试成功，否则报阻塞、路径和错误。"
@@ -198,10 +207,37 @@ fn check_setup_items(setup_turn: Option<&str>, method: &str, p: &Value) -> Resul
 
 type Key = (String, String);
 
+enum Dispatch {
+    Preparing,
+    Single,
+    Shared { setup_turn: String },
+}
+
+impl Dispatch {
+    fn check_items(&self, method: &str, p: &Value) -> Result<()> {
+        match self {
+            Self::Preparing => check_setup_items(None, method, p),
+            Self::Single => Ok(()),
+            Self::Shared { setup_turn } => check_setup_items(Some(setup_turn), method, p),
+        }
+    }
+
+    fn role_bound(&self, root: &str, bound: &HashSet<Key>) -> bool {
+        bound.iter().any(|(id, turn)| {
+            id == root
+                && match self {
+                    Self::Preparing => false,
+                    Self::Single => true,
+                    Self::Shared { setup_turn } => turn != setup_turn,
+                }
+        })
+    }
+}
+
 pub(super) struct Monitor {
     trace: Trace,
     roots: Vec<String>,
-    setup_turn: Option<String>,
+    dispatch: Dispatch,
     bound: HashSet<Key>,
     turns: HashMap<Key, Turn>,
     child_turns: HashMap<Key, String>,
@@ -217,7 +253,7 @@ impl Monitor {
         };
         let root = self.roots.iter().any(|r| r == thread);
         if root {
-            check_setup_items(self.setup_turn.as_deref(), method, p)?;
+            self.dispatch.check_items(method, p)?;
         }
         if root && method == "thread/settings/updated" {
             let s = &p["threadSettings"];
@@ -282,7 +318,7 @@ impl Client {
     }
 
     // The host can replace an explicit title when it sees the first message.
-    // Check before dispatch and after the wave, allowing one correction per check.
+    // Check after the first wave and each subsequent rename or wave.
     fn read_named_root(&mut self, id: &str, parent: Option<&str>, name: &str) -> Result<Value> {
         let mut view = self.read_thread(id)?;
         if !root_named(&view, id, parent, name)? {
@@ -497,21 +533,22 @@ impl Client {
         Ok(())
     }
 
-    fn execute_group(
+    fn prepare_shared(
         &mut self,
         ctx: &Context,
         plan: &Plan,
         intent: &str,
-        counts: &[usize],
-    ) -> Result<Vec<Delivery>> {
-        self.initialize()?;
-        let first = &plan.tasks[0];
-        let compact = !plan.tasks.iter().any(|t| t.full_context);
-        let model = self.open_root(ctx, first, None, compact)?;
+        model: &str,
+        compact: bool,
+    ) -> Result<()> {
         let seed = self.monitor().roots[0].clone();
         let name = title(ctx, "临时", "共同说明");
         self.name_root(&seed, &name)?;
-        let setup = self.wave(&[(None, seed_input(&name, intent))], &model, &first.effort)?;
+        let setup = self.wave(
+            &[(None, seed_input(&name, intent))],
+            model,
+            &plan.tasks[0].effort,
+        )?;
         let monitor = self.monitor();
         ensure!(
             monitor.turns.len() == 1 && monitor.turns[&setup[0]].text.trim() == "READY",
@@ -536,16 +573,49 @@ impl Client {
             monitor.turns.len() == 1 && !monitor.trace.active(),
             "unexpected activity before fork dispatch"
         );
-        monitor.setup_turn = Some(setup[0].1.clone());
-        let orders: Vec<_> = plan
-            .tasks
-            .iter()
-            .zip(counts)
-            .map(|(task, &count)| {
-                let input = json!([{"type":"text","text":task_prompt(task, count)}]);
-                (Some(task.id.as_str()), input)
-            })
-            .collect();
+        monitor.dispatch = Dispatch::Shared {
+            setup_turn: setup[0].1.clone(),
+        };
+        Ok(())
+    }
+
+    fn execute_group(
+        &mut self,
+        ctx: &Context,
+        plan: &Plan,
+        intent: &str,
+        counts: &[usize],
+    ) -> Result<Vec<Delivery>> {
+        self.initialize()?;
+        let first = &plan.tasks[0];
+        let compact = !plan.tasks.iter().any(|t| t.full_context);
+        let model = self.open_root(ctx, first, None, compact)?;
+        let orders = if single_role(plan, counts) {
+            let seed = self.monitor().roots[0].clone();
+            self.role_workspace(ctx, &seed, first)?;
+            let name = title(ctx, "模块负责人", &first.id);
+            self.name_root(&seed, &name)?;
+            // A fresh thread may not be readable until its first message.
+            // open_root checked thread/start. verify_and_archive checks the readback.
+            let monitor = self.monitor();
+            ensure!(
+                monitor.turns.is_empty() && monitor.bound.is_empty() && !monitor.trace.active(),
+                "unexpected activity before fork dispatch"
+            );
+            monitor.trace.start_single(&seed)?;
+            monitor.dispatch = Dispatch::Single;
+            vec![(Some(first.id.as_str()), single_input(&name, intent, first))]
+        } else {
+            self.prepare_shared(ctx, plan, intent, &model, compact)?;
+            plan.tasks
+                .iter()
+                .zip(counts)
+                .map(|(task, &count)| {
+                    let input = json!([{"type":"text","text":task_prompt(task, count)}]);
+                    (Some(task.id.as_str()), input)
+                })
+                .collect()
+        };
         let keys = self.wave(&orders, &model, &first.effort)?;
         self.verify_and_archive(ctx, plan, counts)?;
         let monitor = self.monitor();
@@ -676,12 +746,7 @@ impl Client {
                 return;
             }
             let monitor = self.monitor();
-            let role_bound = monitor.setup_turn.as_ref().is_some_and(|setup| {
-                monitor
-                    .bound
-                    .iter()
-                    .any(|(id, turn)| id == root && turn != setup)
-            });
+            let role_bound = monitor.dispatch.role_bound(root, &monitor.bound);
             if role_bound && monitor.trace.identify(root, &view).is_err() {
                 return;
             }
@@ -727,7 +792,7 @@ pub(crate) fn run(
     client.fork = Some(Monitor {
         trace,
         roots: Vec::new(),
-        setup_turn: None,
+        dispatch: Dispatch::Preparing,
         bound: HashSet::new(),
         turns: HashMap::new(),
         child_turns: HashMap::new(),

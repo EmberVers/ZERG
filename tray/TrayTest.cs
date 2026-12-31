@@ -74,16 +74,11 @@ internal static class TrayTest
         Require(config.StartsWith(original) && config.Contains("[mcp_servers.zerg]"));
         var exe = Path.Combine(Path.GetDirectoryName(installed), "zerg.exe");
         Require(File.Exists(exe) && config.Contains(exe.Replace('\\','/')));
-        const string reference = "sidebar-repeat.md";
-        var path = Path.Combine(Path.GetDirectoryName(installed), reference);
-        var expected = File.ReadAllBytes(path);
-        using (var resource = typeof(TrayTest).Assembly.GetManifestResourceStream(reference))
-        using (var staged = File.OpenRead(path))
-        {
-            Require(expected.Length > 0 && Installer.Hash(resource) == Installer.Hash(staged));
+        CheckReferences(installed);
+        using (File.OpenRead(Path.Combine(Path.GetDirectoryName(installed), "sidebar-repeat.md")))
+        using (File.OpenRead(Path.Combine(Path.GetDirectoryName(installed), "sidebar-ack.js")))
             Require(Installer.Apply(dir, home, null, true) == installed && config == File.ReadAllText(file));
-        }
-        Require(File.ReadAllBytes(path).SequenceEqual(expected));
+        CheckReferences(installed);
         string oldPath = Path.Combine(dir, "0.0.1-old", "zerg.exe").Replace('\\','/');
         File.WriteAllText(file, config.Replace(exe.Replace('\\','/'), oldPath));
         Installer.Apply(dir, home, null, true);
@@ -92,6 +87,10 @@ internal static class TrayTest
         var attach = Path.Combine(dir, "release.py");
         File.WriteAllText(attach, "# offline fixture");
         var devTray = Installer.Apply(devRoot, home, attach, false);
+        CheckReferences(devTray);
+        const string reference = "sidebar-repeat.md";
+        var path = Path.Combine(Path.GetDirectoryName(installed), reference);
+        var expected = File.ReadAllBytes(path);
         var devPath = Path.Combine(Path.GetDirectoryName(devTray), reference);
         Require(File.ReadAllBytes(devPath).SequenceEqual(expected));
         var conflict = (byte[])expected.Clone();
@@ -110,6 +109,14 @@ internal static class TrayTest
         Console.WriteLine("PASS fresh install, upgrade, config preservation, release versions, assets and digest");
         Console.WriteLine(file);
         if (args.Length == 1 && args[0] == "--online") Online(download);
+    }
+
+    private static void CheckReferences(string tray)
+    {
+        foreach (string name in new[] { "sidebar-repeat.md", "sidebar-ack.js" })
+            using (var resource = typeof(TrayTest).Assembly.GetManifestResourceStream(name))
+            using (var staged = File.OpenRead(Path.Combine(Path.GetDirectoryName(tray), name)))
+                Require(staged.Length > 0 && Installer.Hash(resource) == Installer.Hash(staged));
     }
 
     private static void CheckBuild(string output)

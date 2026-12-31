@@ -27,7 +27,8 @@ $versionFile = Join-Path $Output "Version.cs"
 $options = @("/nologo","/optimize+","/platform:x64","/codepage:65001","/warnaserror+",
     "/r:System.Drawing.dll","/r:System.Windows.Forms.dll","/r:System.Web.Extensions.dll",
     "/r:Microsoft.CSharp.dll","/r:Microsoft.VisualBasic.dll","/resource:$Binary,zerg.exe",
-    "/resource:$repo\docs\sidebar-repeat.md,sidebar-repeat.md",$versionFile)
+    "/resource:$repo\docs\sidebar-repeat.md,sidebar-repeat.md",
+    "/resource:$repo\docs\sidebar-ack.js,sidebar-ack.js",$versionFile)
 $options += @('Program.cs','Tray.cs','Releases.cs','Installer.cs') | ForEach-Object {Join-Path $PSScriptRoot $_}
 $setup = Join-Path $Output "ZERG-Setup.exe"
 & $compiler /target:winexe "/out:$setup" "/resource:$repo\LICENSE,ZERG-LICENSE.txt" @options

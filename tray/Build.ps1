@@ -24,12 +24,14 @@ $version = (& $Binary --home (Join-Path $Output "smoke") --session build call ze
 if ($LASTEXITCODE -or $version -notmatch '^\d+\.\d+\.\d+$' -or $version -ne ([version]$version).ToString()) {throw "Invalid runtime"}
 $versionFile = Join-Path $Output "Version.cs"
 [IO.File]::WriteAllText($versionFile,('[assembly:System.Reflection.AssemblyVersion("' + $version + '.0")]'))
+$icon = Join-Path $PSScriptRoot "ZERG.ico"
 $options = @("/nologo","/optimize+","/platform:x64","/codepage:65001","/warnaserror+",
+    "/win32icon:$icon","/resource:$icon,ZERG.ico",
     "/r:System.Drawing.dll","/r:System.Windows.Forms.dll","/r:System.Web.Extensions.dll",
     "/r:Microsoft.CSharp.dll","/r:Microsoft.VisualBasic.dll","/resource:$Binary,zerg.exe",
     "/resource:$repo\docs\sidebar-repeat.md,sidebar-repeat.md",
     "/resource:$repo\docs\sidebar-ack.js,sidebar-ack.js",$versionFile)
-$options += @('Program.cs','Tray.cs','Releases.cs','Installer.cs') | ForEach-Object {Join-Path $PSScriptRoot $_}
+$options += @('Program.cs','Tray.cs','TrayMenu.cs','Releases.cs','Installer.cs') | ForEach-Object {Join-Path $PSScriptRoot $_}
 $setup = Join-Path $Output "ZERG-Setup.exe"
 & $compiler /target:winexe "/out:$setup" "/resource:$repo\LICENSE,ZERG-LICENSE.txt" @options
 if ($LASTEXITCODE) {throw "Tray build failed"}

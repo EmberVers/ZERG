@@ -1,4 +1,5 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -57,10 +58,53 @@ internal static class TrayTest
             return 1;
         }
     }
+    private static void CheckMenu()
+    {
+        using (var resource = typeof(TrayTest).Assembly.GetManifestResourceStream("ZERG.ico"))
+        using (var brand = new Icon(resource, 32, 32))
+        {
+            foreach (int size in new[] { 16, 20, 24, 32, 48 })
+                using (var icon = new Icon(brand, size, size))
+                    Require(icon.Width == size && icon.Height == size);
+
+            using (var menu = new TrayMenu(brand, Program.Version, true))
+            {
+                menu.CreateControl();
+                menu.PerformLayout();
+                Require(menu.LoginItem.Checked && !menu.Items[0].Enabled);
+                var bounds = menu.ExitItem.Bounds;
+                menu.LoginItem.Checked = false;
+                menu.CheckItem.Enabled = false;
+                menu.CheckItem.Text = "正在检查更新…";
+                menu.PerformLayout();
+                Require(!menu.LoginItem.Checked && menu.ExitItem.Bounds == bounds);
+                Require(menu.ClientRectangle.Contains(bounds) && bounds.Height > 0);
+                menu.LoginItem.Select();
+                using (var frame = new Bitmap(menu.Width, menu.Height))
+                {
+                    menu.DrawToBitmap(frame, menu.ClientRectangle);
+                    int y = menu.LoginItem.Bounds.Top + 2;
+                    Require(frame.GetPixel(0, y).R > menu.BackColor.R);
+                    Require(frame.GetPixel(0, y) == frame.GetPixel(frame.Width - 1, y));
+                    Require(frame.GetPixel(0, menu.CheckItem.Bounds.Top + 2).R == menu.BackColor.R);
+                }
+                Point offset;
+                using (var shadow = TrayMenu.MenuShadow.Render(menu, out offset))
+                {
+                    int x = shadow.Width / 2;
+                    int below = menu.Height - offset.Y + 1;
+                    Require(shadow.GetPixel(x, below).A > 0);
+                    Require(shadow.GetPixel(x, below).A > shadow.GetPixel(x, shadow.Height - 1).A);
+                }
+            }
+        }
+    }
+
     private static void Run(string[] args)
     {
         string output = AppDomain.CurrentDomain.BaseDirectory;
         CheckBuild(output);
+        CheckMenu();
         var dir = Path.Combine(output, "tray test " + Guid.NewGuid().ToString("N"));
         StageRecovery(Directory.CreateDirectory(dir).FullName);
         var home = Path.Combine(dir, "Codex 中文");

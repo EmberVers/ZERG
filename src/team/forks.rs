@@ -271,13 +271,13 @@ fn block(team: &mut Team, stopped: bool, reason: &str) {
     }
 }
 
-fn complete(ctx: &Context, team: &mut Team, deliveries: Vec<fork::Delivery>) -> Result<()> {
+fn complete(ctx: &Context, team: &mut Team, mut deliveries: Vec<fork::Delivery>) -> Result<()> {
     ensure!(
         deliveries.len() == team.progress.len(),
         "forks 交付数量不符"
     );
     let mut threads = HashSet::new();
-    for (task, d) in team.plan.tasks.iter().zip(&deliveries) {
+    for (task, d) in team.plan.tasks.iter().zip(&mut deliveries) {
         let id = d.thread_id.as_str();
         ensure!(
             !id.is_empty()
@@ -291,9 +291,16 @@ fn complete(ctx: &Context, team: &mut Team, deliveries: Vec<fork::Delivery>) -> 
                 && threads.insert(id.to_ascii_lowercase()),
             "forks 会话无效或重复"
         );
-        bridge::validate_delivery(ctx, task, d.blocked, &d.summary, &d.evidence)?;
+        bridge::validate_briefs(&d.summary, &d.evidence)?;
+        // A missing output belongs to this task. Keep the other reports for
+        // review, but withhold the receipt and keep all write reservations.
+        if bridge::validate_files(ctx, task, d.blocked).is_err() {
+            d.blocked = true;
+            d.summary = "本岗交付文件未通过核验。".into();
+            d.evidence = "请核对本岗资源清单。每项都须是项目内非空的普通文件，且路径安全。".into();
+        }
     }
-    // Never expose a partial wave, even if the last brief or file fails.
+    // Publish atomically only after all identities and briefs check out.
     team.fork.as_mut().context("非 forks 计划")?.stage = Stage::Stopped;
     for (p, d) in team.progress.iter_mut().zip(deliveries) {
         p.thread_id = Some(d.thread_id);
@@ -370,7 +377,7 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
                     block(
                         &mut team,
                         true,
-                        "全员已停笔，交付会话、简报或文件未通过核验",
+                        "全员已停笔，交付数量、会话或简报未通过核验",
                     );
                 }
             }

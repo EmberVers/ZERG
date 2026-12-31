@@ -198,6 +198,43 @@ fn blocked_is_not_proof_that_writers_stopped() -> Result<()> {
 }
 
 #[test]
+fn missing_file_keeps_other_verified_reports_but_blocks_receipt() -> Result<()> {
+    let ctx = context()?;
+    let mut plan = plan()?;
+    for (task, name) in plan
+        .tasks
+        .iter_mut()
+        .zip(["Cargo.toml", "private-missing.txt"])
+    {
+        task.writable = true;
+        task.resources = vec![name.into()];
+    }
+    let mut team = prepare(&ctx, &plan, INTENT, &[0, 0])?;
+    let reports = deliveries();
+    let writer = reports[1].thread_id.clone();
+    complete(&ctx, &mut team, reports)?;
+    let view = team.view();
+    check_public(&ctx, &team.run_id, &view);
+    assert_eq!(view["status"], "blocked");
+    assert_eq!(view["stopped"], true);
+    assert_eq!(view["ready_to_build"], false);
+    assert_eq!(view["tasks"][0]["summary"], "reviewed first");
+    assert_eq!(view["tasks"][1]["thread_id"], writer);
+    assert_eq!(view["tasks"][1]["status"], "blocked");
+    assert!(
+        view["tasks"][1]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("文件")
+    );
+    let run = ledger::create(&ctx, team)?.run_id;
+    assert!(act(&ctx, &run, json!({"action":"receipt"})).is_err());
+    assert!(act(&ctx, &run, json!({"action":"accept","evidence":"checked"})).is_err());
+    assert!(rework_prompt(&ctx, &run, "b", "fix").is_err());
+    Ok(())
+}
+
+#[test]
 fn invalid_second_delivery_never_makes_the_wave_ready() -> Result<()> {
     let ctx = context()?;
     for fault in [

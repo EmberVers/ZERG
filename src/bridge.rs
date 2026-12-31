@@ -2,8 +2,8 @@
 mod delivery;
 
 use crate::{jobs::Task, tool};
-pub(crate) use delivery::validate_briefs;
 pub use delivery::validate_delivery;
+pub(crate) use delivery::{validate_briefs, validate_files};
 use serde_json::{Value, json};
 
 pub(crate) const BRIEF_BYTES: usize = 600;

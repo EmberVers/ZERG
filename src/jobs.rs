@@ -205,19 +205,19 @@ pub fn register(list: &mut Vec<Value>) {
     ));
     list.push(tool(
         "zerg_status",
-        "Worker runs only.",
+        "List workers or read one worker or team run by ID.",
         json!({"run_id":{"type":"string"}}),
         &[],
     ));
     list.push(tool(
         "zerg_wait",
-        "Wait for worker briefs.",
+        "Workers only. For forks or foremen use zerg_team watch.",
         json!({"run_id":{"type":"string"},"timeout_ms":{"type":"integer","maximum":60000}}),
         &["run_id"],
     ));
     list.push(tool(
         "zerg_result",
-        "Read worker evidence.",
+        "Read worker evidence or a team task's reported summary and evidence.",
         json!({
             "run_id": {"type": "string"},
             "task": {"type": "string"},
@@ -249,7 +249,10 @@ fn validate_plan(ctx: &Context, p: &Plan, limit: usize) -> Result<Option<PathBuf
         (1..=limit).contains(&p.max_parallel),
         "parallelism outside 1..{limit}"
     );
-    ensure!((5..=1800).contains(&p.timeout_secs), "invalid timeout");
+    ensure!(
+        (5..=1800).contains(&p.timeout_secs),
+        "timeout_secs must be 5 to 1800"
+    );
     ensure!(
         !p.persistent || enabled("SWARM_ALLOW_PERSIST"),
         "persistent windows not enabled"
@@ -601,6 +604,44 @@ fn require_worker_role(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
+// Workers and teams have separate journals. Only the two read queries can
+// fall back to the owner's normal team view. No wait, control or acceptance.
+fn team_query(
+    ctx: &Context,
+    name: &str,
+    id: &str,
+    args: &Value,
+    error: anyhow::Error,
+) -> Result<Value> {
+    if !matches!(name, "zerg_status" | "zerg_result") {
+        return Err(error);
+    }
+    let Ok(view) = crate::team::call(ctx, json!({"action":"status","run_id":id})) else {
+        return Err(error);
+    };
+    if name == "zerg_result"
+        && let Some(task) = args["task"].as_str()
+    {
+        let row = view["tasks"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["id"] == task))
+            .context("unknown task")?;
+        let text = [row["summary"].as_str(), row["evidence"].as_str()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let from = args["offset"].as_u64().unwrap_or_default() as usize;
+        // Team reports are bounded to two 600-byte fields, under one result page.
+        return Ok(json!({
+            "id":task, "effort":row["effort"], "status":row["status"], "route":view["route"],
+            "text":text.get(from..).context("invalid byte offset")?,
+            "storage_truncated":false, "next_offset":null
+        }));
+    }
+    Ok(view)
+}
+
 pub fn call(ctx: &Context, name: &str, args: Value) -> Result<Value> {
     ensure!(enabled("SWARM_ALLOW_RUN"), "background execution disabled");
     if name == "zerg_run" {
@@ -617,7 +658,10 @@ pub fn call(ctx: &Context, name: &str, args: Value) -> Result<Value> {
     if name == "zerg_wait" {
         return wait(ctx, id, args["timeout_ms"].as_u64());
     }
-    let r = read(ctx, id)?;
+    let r = match read(ctx, id) {
+        Ok(run) => run,
+        Err(error) => return team_query(ctx, name, id, &args, error),
+    };
     if name == "zerg_control" {
         if retry {
             let task = args["task"].as_str().context("missing task id")?;

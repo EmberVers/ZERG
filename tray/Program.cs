@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -13,9 +14,13 @@ internal static class Program
     internal static string CodexHome = Environment.GetEnvironmentVariable("CODEX_HOME") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
 
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDPIAware();
+
     [STAThread]
     private static int Main(string[] args)
     {
+        SetProcessDPIAware();
         Application.EnableVisualStyles();
         string mode = args.Length == 0 ? "" : args[0];
         try
@@ -41,7 +46,7 @@ internal static class Program
             bool attach = mode == "--attach" && args.Length == 2;
             if (mode != "" && mode != "--upgrade" && !attach) return 2;
             if (mode == "" && MessageBox.Show(
-                "安装 ZERG " + Version + " 到当前用户并启动托盘？\n\n将为 Codex 注册本机 MCP，支持本机执行、文件写入和并行派工。保留其他设置，不自动信任 Hook，不关闭现有会话。\n\n右键托盘的绿色 Z 即可检查并安装公开更新，无需登录 GitHub。",
+                "安装 ZERG " + Version + " 到当前用户并启动托盘？\n\n将为 Codex 注册本机 MCP，支持本机执行、文件写入和并行派工。保留其他设置，不自动信任 Hook，不关闭现有会话。\n\n右键单击 ZERG 托盘图标即可检查并安装公开更新，无需登录 GitHub。",
                 "ZERG", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return 0;
             bool first;
             using (var guard = new Mutex(true, @"Local\ZERG.Install", out first))

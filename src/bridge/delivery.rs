@@ -45,6 +45,10 @@ pub fn validate_delivery(
     evidence: &str,
 ) -> Result<()> {
     validate_briefs(summary, evidence)?;
+    validate_files(ctx, task, blocked)
+}
+
+pub(crate) fn validate_files(ctx: &Context, task: &Task, blocked: bool) -> Result<()> {
     if blocked || !task.writable {
         return Ok(());
     }

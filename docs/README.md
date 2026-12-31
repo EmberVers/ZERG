@@ -14,7 +14,7 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 
 ## 更新
 
-右键 Windows 通知区域的绿色 **Z**，选择 **检查更新**。有新版本时托盘会从公开的 GitHub Release 下载、校验并安装新版。托盘只在点击时联网，不会关闭 Codex。旧连接可以等工作结束后重启 Codex 再刷新。
+右键 Windows 通知区域的 **ZERG** 图标，选择 **检查更新**。从 0.14.10 起，图标是黑白螺旋，旧版为绿色 **Z**。有新版本时托盘会从公开的 GitHub Release 下载、校验并安装新版。托盘只在点击时联网，不会关闭 Codex。等正在执行的任务全部结束后，再重启 Codex 刷新旧连接。
 
 自 **0.14.4** 起，托盘直接从固定的 [GitHub Release 公开清单](https://github.com/EmberVers/ZERG/releases/latest/download/ZERG-Update.json) 读取版本号和安装包的 SHA-256 摘要，再按清单指定的版本标签（tag）下载对应的安装包。整个过程不占用 GitHub API 额度，无需 Git、GitHub CLI（`gh`）或 GitHub 账号。网络限制仍可能影响 GitHub 下载。
 
@@ -49,6 +49,10 @@ ZERG 为 Codex 提供本机日志检索、命令执行和并行派工。Agent �
 需要核对时在同一会话用 `load('zerg:sent:'+n)` 取回第 n 条的 `threadId` 和 `turnId`。引用缺失时回查原会话，切勿自动重发。发送成功不表示对方已处理、已批准或已完成。来信、交付依据与验收步骤保持原样。
 
 ### 交付与验收（自 0.14.4 起）
+
+自 **0.14.10** 起，创建批次的会话可以用 `zerg_status(run_id)` 查询 Fork 和侧栏团队，也可以用 `zerg_result(run_id, task)` 读取指定岗位已上报的摘要和证据。查看整个批次时省略 `task`。等待和验收仍用 `zerg_team`。
+
+Fork 某岗的交付文件缺失、为空或路径校验失败时，其他岗的有效简报会保留。整批仍为 `blocked`，不能验收，也不会自动释放写入预留。
 
 1. 并行实现期间各岗只读自查或预览，不做公共构建和测试。自 **0.14.6** 起，交付文字可用普通缩进，工具不会仅凭缩进判定为代码块。
 2. 总管用 `zerg_team` 的 `watch` 默认等齐交付（`until=ready`）。侧栏的 `watch` 和 `receipt` 都要用 `bindings` 列全已派任务与会话的对应关系（`task`、`thread_id`）。核对计划 `status=delivered` 并确认各岗及下级全员停笔，Fork 还须确认 `stopped=true`。默认 `watch` 核验成功会附上文件清单 `files` 和交付证明 `proof`，缺 `proof` 再取 `receipt`。

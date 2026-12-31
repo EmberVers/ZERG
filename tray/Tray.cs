@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.IO;
@@ -10,8 +9,8 @@ using System.Windows.Forms;
 
 internal sealed class Tray : ApplicationContext
 {
-    private readonly ContextMenuStrip menu;
-    private readonly ToolStripItem checkItem;
+    private readonly TrayMenu menu;
+    private readonly Icon brand;
     private readonly Icon icon;
     private NotifyIcon notify;
     private int busy;
@@ -22,25 +21,32 @@ internal sealed class Tray : ApplicationContext
     {
         if (silent) return;
 
-        string title = "ZERG v" + Program.Version;
-        menu = new ContextMenuStrip();
-        menu.Items.Add(title).Enabled = false;
-        checkItem = menu.Items.Add("检查更新", null, delegate { Check(); });
-        var login = new ToolStripMenuItem("登录时启动") { Checked = AtLogin(false) };
-        login.Click += delegate {
-            try { login.Checked = AtLogin(true); }
-            catch { notify.ShowBalloonTip(4000, "ZERG", "无法保存登录启动偏好。", ToolTipIcon.Warning); }
-        };
-        menu.Items.Add(login);
-        menu.Items.Add("退出托盘", null, delegate { ExitThread(); });
-        icon = CreateIcon();
-        notify = new NotifyIcon
+        notify = new NotifyIcon();
+        try
         {
-            Text = title,
-            Icon = icon,
-            ContextMenuStrip = menu,
-            Visible = true
-        };
+            using (Stream resource = typeof(Tray).Assembly.GetManifestResourceStream("ZERG.ico"))
+            {
+                if (resource == null) throw new InvalidDataException("缺少托盘图标 ZERG.ico。");
+                brand = new Icon(resource, SystemInformation.IconSize);
+            }
+            icon = new Icon(brand, SystemInformation.SmallIconSize);
+            menu = new TrayMenu(brand, Program.Version, AtLogin(false));
+            menu.CheckItem.Click += delegate { Check(); };
+            menu.LoginItem.Click += delegate {
+                try { menu.LoginItem.Checked = AtLogin(true); }
+                catch { notify.ShowBalloonTip(4000, "ZERG", "无法保存登录启动偏好。", ToolTipIcon.Warning); }
+            };
+            menu.ExitItem.Click += delegate { ExitThread(); };
+            notify.Text = "ZERG v" + Program.Version;
+            notify.Icon = icon;
+            notify.ContextMenuStrip = menu;
+            notify.Visible = true;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     internal void NotifyUpdated()
@@ -105,7 +111,7 @@ internal sealed class Tray : ApplicationContext
         if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
         try
         {
-            if (notify != null) { checkItem.Enabled = false; checkItem.Text = "正在检查更新…"; }
+            if (notify != null) { menu.CheckItem.Enabled = false; menu.CheckItem.Text = "正在检查更新…"; }
             string result;
             ToolTipIcon status = ToolTipIcon.Info;
             try
@@ -125,7 +131,7 @@ internal sealed class Tray : ApplicationContext
         }
         finally
         {
-            if (notify != null) { checkItem.Enabled = true; checkItem.Text = "检查更新"; }
+            if (notify != null) { menu.CheckItem.Enabled = true; menu.CheckItem.Text = "检查更新"; }
             Volatile.Write(ref busy, 0);
         }
     }
@@ -137,50 +143,10 @@ internal sealed class Tray : ApplicationContext
             notify.Visible = false;
             notify.Dispose();
             notify = null;
-            menu.Dispose();
-            icon.Dispose();
+            if (menu != null) menu.Dispose();
+            if (icon != null) icon.Dispose();
+            if (brand != null) brand.Dispose();
         }
         base.Dispose(disposing);
-    }
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(IntPtr handle);
-
-    private static Icon CreateIcon()
-    {
-        int size = SystemInformation.SmallIconSize.Width;
-        using (Bitmap bitmap = new Bitmap(size, size))
-        {
-            using (Graphics g = Graphics.FromImage(bitmap))
-            using (GraphicsPath background = new GraphicsPath())
-            using (Brush dark = new SolidBrush(Color.FromArgb(28, 16, 45)))
-            using (Brush mint = new SolidBrush(Color.FromArgb(91, 255, 201)))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.ScaleTransform(size / 16f, size / 16f);
-                background.AddArc(0, 0, 7, 7, 180, 90);
-                background.AddArc(9, 0, 7, 7, 270, 90);
-                background.AddArc(9, 9, 7, 7, 0, 90);
-                background.AddArc(0, 9, 7, 7, 90, 90);
-                background.CloseFigure();
-                g.FillPath(dark, background);
-                g.FillPolygon(mint, new Point[] {
-                    new Point(4, 3), new Point(14, 3), new Point(8, 10), new Point(14, 10),
-                    new Point(12, 13), new Point(2, 13), new Point(8, 6), new Point(2, 6)
-                });
-            }
-
-            IntPtr handle = bitmap.GetHicon();
-            try
-            {
-                using (Icon borrowed = Icon.FromHandle(handle))
-                    return (Icon)borrowed.Clone();
-            }
-            finally
-            {
-                DestroyIcon(handle);
-            }
-        }
     }
 }

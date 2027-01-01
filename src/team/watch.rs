@@ -117,7 +117,7 @@ impl Watch<'_> {
             "run_id":team.run_id, "status":status, "next_action":next, "delivery":team.delivery(),
             "ready_to_build":status == "delivered", "reason":reason, "cursor":cursor
         });
-        if matches!(reason, "ready" | "blocked") {
+        if matches!(reason, "ready" | "blocked" | "dispatch" | "changed") {
             reply["tasks"] = Value::Array(team.tasks_with_actions());
         }
         // Status and controller stop information must describe the same snapshot.

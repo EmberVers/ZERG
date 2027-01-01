@@ -315,3 +315,82 @@ fn replay_and_unrelated_revision_preserve_managed_writes() -> Result<()> {
     assert_eq!(ledger::load(&ctx, &saved.run_id)?.baseline, saved.baseline);
     Ok(())
 }
+
+#[test]
+fn lost_claim_and_report_responses_replay_from_ledger() -> Result<()> {
+    let home = std::env::temp_dir()
+        .join("zerg-replay-tests")
+        .join(Uuid::new_v4().to_string());
+    let owner = Context::new(
+        env!("CARGO_MANIFEST_DIR").as_ref(),
+        Some("owner".into()),
+        Some(home.clone()),
+    )?;
+    let saved = ledger::create(
+        &owner,
+        plan(json!([
+            {"id":"write","prompt":"original assignment"},
+            {"id":"compile","prompt":"compile after write","depends_on":["write"]},
+            {"id":"test","prompt":"test after compile","depends_on":["compile"]}
+        ]))?,
+    )?;
+    let run = &saved.run_id;
+    let lead = || {
+        Context::new(
+            env!("CARGO_MANIFEST_DIR").as_ref(),
+            Some("lead-write".into()),
+            Some(home.clone()),
+        )
+    };
+    let invoke = |ctx: &Context, mut args: Value| -> Result<Value> {
+        args["run_id"] = json!(run);
+        call(ctx, args)
+    };
+    let issued = invoke(&owner, json!({"action":"issue","task":"write"}))?;
+    let claim = invoke(
+        &lead()?,
+        json!({
+            "action":"claim","task":"write","ticket":issued["ticket"]
+        }),
+    )?;
+    // Restart from the same DB and same host session without the old response.
+    assert_eq!(
+        ledger::running_claims(&lead()?)?,
+        vec![json!({"run_id":run,"task":"write","revision":1})]
+    );
+    assert!(ledger::running_claims(&owner)?.is_empty());
+    let resumed = invoke(&lead()?, json!({"action":"claim","task":"write"}))?;
+    assert_eq!(resumed, claim);
+    let foreign = Context {
+        session: "foreign".into(),
+        ..lead()?
+    };
+    assert!(invoke(&foreign, json!({"action":"claim","task":"write"})).is_err());
+    assert!(invoke(&owner, json!({"action":"issue","task":"compile"})).is_err());
+    let delivery = json!({"action":"report","task":"write","revision":1,
+        "summary":"done","evidence":"verified source"});
+    let recorded = invoke(&lead()?, delivery.clone())?;
+    let cursor_replay = invoke(&lead()?, delivery.clone())?;
+    assert_eq!(recorded, cursor_replay);
+    assert!(ledger::running_claims(&lead()?)?.is_empty());
+    let mut changed = delivery.clone();
+    changed["summary"] = json!("different");
+    assert!(invoke(&lead()?, changed).is_err());
+    assert!(invoke(&foreign, delivery.clone()).is_err());
+    let watch = invoke(
+        &owner,
+        json!({"action":"watch","bindings":[
+            {"task":"write","thread_id":"lead-write"}
+        ]}),
+    )?;
+    assert_eq!(watch["reason"], "dispatch");
+    assert!(invoke(&owner, json!({"action":"issue","task":"test"})).is_err());
+    invoke(
+        &owner,
+        json!({"action":"revise","task":"write","correction":"fix"}),
+    )?;
+    let next = invoke(&lead()?, json!({"action":"claim","task":"write"}))?;
+    assert_eq!(next["revision"], 2);
+    assert!(invoke(&lead()?, delivery).is_err());
+    Ok(())
+}

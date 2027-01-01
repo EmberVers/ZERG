@@ -775,7 +775,8 @@ pub(crate) fn run(
     intent: &str,
     counts: &[usize],
     usage_file: &Path,
-) -> Result<Vec<Delivery>> {
+    publish: impl FnOnce(Vec<Delivery>) -> Result<()>,
+) -> Result<()> {
     let trace = Trace::new(usage_file)?;
     let req = Request {
         cwd: ctx.root.clone(),
@@ -803,10 +804,14 @@ pub(crate) fn run(
     // group deadline. Drop still closes the dedicated process on every path.
     let deadline = client.deadline;
     client.deadline -= Duration::from_millis((plan.timeout_secs * 100).min(2000));
-    let result = client.execute_group(ctx, plan, intent, counts);
-    if result.is_err() {
-        client.deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-        client.cleanup(ctx);
+    match client.execute_group(ctx, plan, intent, counts) {
+        // The delivery is committed directly while the controller and host
+        // are still alive, after all stop/identity/archive checks.
+        Ok(deliveries) => publish(deliveries),
+        Err(error) => {
+            client.deadline = deadline.min(Instant::now() + Duration::from_secs(3));
+            client.cleanup(ctx);
+            Err(error)
+        }
     }
-    result
 }

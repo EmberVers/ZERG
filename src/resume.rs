@@ -29,26 +29,59 @@ fn read(ctx: &Context, history: team::History) -> Result<Value> {
     {
         snapshot["recent_teams"] = Value::Array(teams);
     }
+    if let Ok(claims) = team::running_claims(ctx)
+        && !claims.is_empty()
+    {
+        snapshot["running_claims"] = Value::Array(claims);
+    }
     Ok(snapshot)
 }
 
 // Only IDs, bounded counters and a review flag cross the hook boundary. Never paste a stored
 // assignment, correction, issue ticket or delivery into a resumed supervisor.
+#[cfg(test)]
 pub fn team_hint(snapshot: &Value) -> Option<Value> {
-    let row = snapshot["recent_teams"]
-        .as_array()?
-        .iter()
-        .find(|row| !matches!(row["status"].as_str(), Some("accepted" | "cancelled")))?;
-    let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
-    let total = row["total"].as_u64().filter(|n| (1..=8).contains(n))?;
-    let delivered = row["completed"].as_u64().filter(|n| *n <= total)?;
-    // A full count alone cannot confirm a controller stop. Reject inconsistent projections.
-    let ready_to_review =
-        row["status"] == "delivered" && delivered == total && row["ready_to_build"] == true;
-    Some(json!({
-        "run_id": id.to_string(), "delivered": delivered, "total": total,
-        "ready_to_review": ready_to_review
-    }))
+    team_hints(snapshot).into_iter().next()
+}
+
+pub fn team_hints(snapshot: &Value) -> Vec<Value> {
+    snapshot["recent_teams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| !matches!(row["status"].as_str(), Some("accepted" | "cancelled")))
+        .filter_map(|row| {
+            let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
+            let total = row["total"].as_u64().filter(|n| (1..=8).contains(n))?;
+            let delivered = row["completed"].as_u64().filter(|n| *n <= total)?;
+            let ready_to_review =
+                row["status"] == "delivered" && delivered == total && row["ready_to_build"] == true;
+            Some(json!({
+                "run_id": id.to_string(), "delivered": delivered, "total": total,
+                "ready_to_review": ready_to_review
+            }))
+        })
+        .take(3)
+        .collect()
+}
+
+pub fn claim_hints(snapshot: &Value) -> Vec<Value> {
+    snapshot["running_claims"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = Uuid::parse_str(row["run_id"].as_str()?).ok()?;
+            let task = row["task"].as_str().filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 48
+                    && s.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c))
+            })?;
+            let revision = row["revision"].as_u64().filter(|n| *n > 0)?;
+            Some(json!({"run_id":id.to_string(),"task":task,"revision":revision}))
+        })
+        .take(3)
+        .collect()
 }
 
 fn progress(id: &str, status: &str, tasks: &[jobs::Work]) -> Value {
@@ -187,5 +220,25 @@ mod tests {
             compact(&snapshot),
             json!([{"run_id": ID, "status": "unavailable", "completed": 0, "total": 0}])
         );
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    #[test]
+    fn recovery_hints_include_multiple_unreviewed_waves_and_only_bound_claim_metadata() {
+        let rows = json!({"recent_teams": [
+            {"run_id":"12345678-1234-4321-8765-123456789abc","status":"delivered","total":2,"completed":2,"ready_to_build":true},
+            {"run_id":"aaaaaaaa-1234-4321-8765-123456789abc","status":"delivered","total":1,"completed":1,"ready_to_build":true}
+        ],"running_claims":[
+            {"run_id":"12345678-1234-4321-8765-123456789abc","task":"write.模块","revision":2,"prompt":"private"},
+            {"run_id":"aaaaaaaa-1234-4321-8765-123456789abc","task":"bad\nname","revision":2}
+        ]});
+        assert_eq!(team_hints(&rows).len(), 2);
+        let claims = claim_hints(&rows);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0]["task"], "write.模块");
+        assert!(claims[0].get("prompt").is_none());
     }
 }

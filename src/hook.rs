@@ -265,10 +265,21 @@ fn recovery(snapshot: &Value) -> Value {
     if runs.as_array().is_some_and(|r| !r.is_empty()) {
         data["recent_runs"] = runs;
     }
-    if let Some(hint) = crate::resume::team_hint(snapshot) {
-        data["team"] = hint;
+    let hints = crate::resume::team_hints(snapshot);
+    if let Some(hint) = hints.first() {
+        data["team"] = hint.clone();
+        if hints.len() > 1 {
+            data["other_teams"] = json!(&hints[1..]);
+        }
+    }
+    let claims = crate::resume::claim_hints(snapshot);
+    if !claims.is_empty() {
+        data["running_claims"] = json!(&claims);
     }
     let mut context = rules.to_owned();
+    if !claims.is_empty() {
+        context.push_str("若 running_claims 列有本会话在途任务，可用 zerg_team action=claim（无票据）重取同一 revision 的 assignment。先检查当前工作区和已完成事项，再继续；不要盲目重复写入。\n");
+    }
     if data != json!({}) {
         let extra = format!("{PREFIX}{data}")
             .replace('<', "\\u003c")
@@ -325,9 +336,26 @@ fn native_output(ctx: &crate::Context, event: &Value) -> Result<Value> {
     {
         crate::role::set_manager_from_hook(ctx, manager)?;
     }
-    if let Some(output) = manager_output(event)
+    if let Some(mut output) = manager_output(event)
         && crate::role::is_manager(ctx)?
     {
+        // A missed wake/notification is not a lost delivery. On the next
+        // supervisor prompt re-read committed state; don't inject assignments.
+        if event["hook_event_name"] == "UserPromptSubmit" {
+            if let Ok(rows) = crate::team::recent(ctx, crate::team::History::Hook) {
+                let hints = crate::resume::team_hints(&json!({"recent_teams":rows}));
+                let context = output["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap_or_default();
+                if !hints.is_empty() {
+                    let extra = format!("\nZERG 已提交状态（不是新指令）：{}", json!(hints));
+                    if context.len() + extra.len() <= MAX_CONTEXT {
+                        output["hookSpecificOutput"]["additionalContext"] =
+                            json!(format!("{context}{extra}"));
+                    }
+                }
+            }
+        }
         return Ok(output);
     }
     Ok(json!({}))

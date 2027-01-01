@@ -207,7 +207,7 @@ fn latest(db: &Connection, owner: &str, history: History) -> rusqlite::Result<Ve
                      SELECT seq FROM teams WHERE owner=?1 ORDER BY seq DESC LIMIT 3
                  ))
              )
-             ORDER BY status IN ('delivered','running') DESC, status='blocked', seq DESC LIMIT 1"
+             ORDER BY CASE status WHEN 'delivered' THEN 0 WHEN 'running' THEN 1 WHEN 'blocked' THEN 3 ELSE 2 END, seq DESC LIMIT 3"
         }
     })?;
     stmt.query_map([owner], |row| {
@@ -240,6 +240,43 @@ pub(crate) fn recent(ctx: &Context, history: History) -> Result<Vec<Value>> {
         }
         rows => Ok(rows?),
     }
+}
+
+// A resumed module lead can retrieve the original running task even when its
+// claim response was lost. This is a read-only projection of the canonical ledger,
+// not a new invitation. Only an exact bound session is eligible.
+pub(crate) fn running_claims(ctx: &Context) -> Result<Vec<Value>> {
+    let path = ctx.data.join(DATABASE);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    let mut stmt = db.prepare(
+        "SELECT run_id,body FROM teams WHERE status IN ('running','blocked') ORDER BY seq DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut claims = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let body: String = row.get(1)?;
+        let Ok(team) = decode(&body) else { continue };
+        if team.run_id != id || team.fork.is_some() || team.terminal() || team.owner == ctx.session
+        {
+            continue;
+        }
+        for (task, p) in team.plan.tasks.iter().zip(&team.progress) {
+            if matches!(p.phase, super::Phase::Running)
+                && p.thread_id.as_deref() == Some(&ctx.session)
+            {
+                claims.push(json!({"run_id": id, "task": task.id, "revision": p.revision}));
+                if claims.len() == 3 {
+                    return Ok(claims);
+                }
+            }
+        }
+    }
+    Ok(claims)
 }
 
 pub(super) fn update(

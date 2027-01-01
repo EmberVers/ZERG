@@ -10,7 +10,7 @@ mod watch;
 use crate::{Context, bridge, jobs::Plan};
 use anyhow::{Context as _, Result, bail, ensure};
 pub(crate) use forks::rework_prompt;
-pub(crate) use ledger::{History, recent};
+pub(crate) use ledger::{History, recent, running_claims};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -163,7 +163,8 @@ impl Team {
             .map(|(i, (task, p))| {
                 let mut row = json!({
                     "id": task.id, "effort": task.effort,
-                    "status": p.phase.status(), "revision": p.revision
+                    "status": p.phase.status(), "revision": p.revision,
+                    "depends_on": task.depends_on
                 });
                 if let Some(id) = &p.thread_id {
                     row["thread_id"] = json!(id);
@@ -313,6 +314,7 @@ enum Action {
         proof: Option<String>,
     },
     Cancel {},
+    Restart {},
 }
 
 impl Action {
@@ -387,6 +389,9 @@ pub fn call(ctx: &Context, mut args: Value) -> Result<Value> {
         } => {
             return receipt::accept(ctx, &team, evidence, proof);
         }
+        Action::Restart {} if team.fork.is_some() => {
+            return forks::restart(ctx, &team);
+        }
         Action::Cancel {} if team.fork.is_some() => {
             return ledger::update(ctx, &run_id, |current| forks::cancel(current, session));
         }
@@ -442,8 +447,11 @@ pub fn call(ctx: &Context, mut args: Value) -> Result<Value> {
             evidence,
             blocked,
         } => {
-            let i = team.reportable(session, task, *revision)?;
-            bridge::validate_delivery(ctx, &team.plan.tasks[i], *blocked, summary, evidence)?;
+            let (i, replay) =
+                team.reportable(session, task, *revision, *blocked, summary, evidence)?;
+            if !replay {
+                bridge::validate_delivery(ctx, &team.plan.tasks[i], *blocked, summary, evidence)?;
+            }
         }
         _ => {}
     }
@@ -562,6 +570,9 @@ impl Team {
         let i = self.index(task)?;
         let p = &self.progress[i];
         match (&p.phase, p.thread_id.as_deref(), ticket) {
+            // A bound session can resume its exact running revision following a
+            // lost response / restart. No new invitation or slot is consumed.
+            (Phase::Running, Some(id), None) if id == session => return Ok(i),
             (Phase::Issued { ticket_hash }, None, Some(value)) if digest(value) == *ticket_hash => {
                 ensure!(
                     !self
@@ -580,17 +591,41 @@ impl Team {
         Ok(i)
     }
 
-    fn reportable(&self, session: &str, task: &str, revision: u64) -> Result<usize> {
-        ensure!(!self.terminal(), "计划已结束");
+    fn reportable(
+        &self,
+        session: &str,
+        task: &str,
+        revision: u64,
+        blocked: bool,
+        summary: &str,
+        evidence: &str,
+    ) -> Result<(usize, bool)> {
         let i = self.index(task)?;
         let p = &self.progress[i];
         ensure!(
             p.thread_id.as_deref() == Some(session),
             "仅认领会话可以交付"
         );
-        ensure!(matches!(p.phase, Phase::Running), "任务未在执行");
         ensure!(revision == p.revision, "交付 revision 已失效");
-        Ok(i)
+        match &p.phase {
+            Phase::Reported {
+                blocked: old,
+                summary: prior,
+                evidence: proof,
+            } => {
+                ensure!(
+                    *old == blocked && prior == summary && proof == evidence,
+                    "本轮交付已经记录，不可覆盖；请主管发起返工"
+                );
+                // Identical receipt replay is read-only, also after acceptance.
+                Ok((i, true))
+            }
+            Phase::Running => {
+                ensure!(!self.terminal(), "计划已结束");
+                Ok((i, false))
+            }
+            _ => bail!("任务未在执行"),
+        }
     }
 
     fn revise(&mut self, task: &str, correction: String) -> Result<()> {
@@ -697,7 +732,14 @@ impl Team {
                 evidence,
                 blocked,
             } => {
-                let i = self.reportable(session, &task, revision)?;
+                let (i, replay) =
+                    self.reportable(session, &task, revision, blocked, &summary, &evidence)?;
+                if replay {
+                    return Ok(json!({
+                        "run_id": self.run_id, "task": task, "revision": revision,
+                        "status": self.progress[i].phase.status()
+                    }));
+                }
                 let phase = Phase::Reported {
                     blocked,
                     summary,
@@ -711,6 +753,7 @@ impl Team {
             }
             Action::Revise { task, correction } => self.revise(&task, correction)?,
             Action::Watch { .. }
+            | Action::Restart {}
             | Action::Receipt { .. }
             | Action::Accept { proof: Some(_), .. } => {
                 bail!("操作须经专用核验入口");

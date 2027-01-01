@@ -57,9 +57,9 @@ pub fn register(tools: &mut Vec<Value>) {
         "Watch for status=delivered. For next_action=review, confirm all writers stopped and review evidence. \
          ready_to_build is a legacy delivery flag only. Reuse watch proof or get receipt if missing. \
          Only after review passes, accept(evidence,proof). Bindings only for sidebar. \
-         Cancel does not stop writers. Leads claim then report.",
+         Cancel does not stop writers. Leads claim then report. The original bound lead can claim without a ticket to recover its current running revision; identical reports can be retried. Restart only for a fork explicitly marked next_action=restart (no host was launched).",
         json!({
-            "action": {"type":"string", "enum":["status","issue","claim","report","revise","accept","cancel","dispatch","watch","receipt"]},
+            "action": {"type":"string", "enum":["status","issue","claim","report","revise","accept","cancel","dispatch","watch","receipt","restart"]},
             "run_id": {"type":"string","minLength":1},
             "bindings":{"type":"array","maxItems":8,"description":"Verified sidebar IDs.",
                 "items":{"type":"object","properties":{"task":{"type":"string"},"thread_id":{"type":"string"}},
@@ -203,7 +203,7 @@ mod tests {
             schema["properties"]["action"]["enum"],
             json!([
                 "status", "issue", "claim", "report", "revise", "accept", "cancel", "dispatch",
-                "watch", "receipt"
+                "watch", "receipt", "restart"
             ])
         );
         let fields = &schema["properties"];

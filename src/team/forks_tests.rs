@@ -459,3 +459,52 @@ fn replay_requires_same_topology_and_ordered_subagent_counts() -> Result<()> {
     assert!(ledger::create(&ctx, Team::new(&ctx.session, &plan, INTENT)?).is_err());
     Ok(())
 }
+
+#[test]
+fn verified_completion_survives_controller_exit_before_supervisor_observation() -> Result<()> {
+    let ctx = context()?;
+    let mut team = running(&ctx)?;
+    team.fork.as_mut().unwrap().stage = Stage::Active;
+    let run = ledger::create(&ctx, team)?.run_id;
+    let lock = store::lock(&ctx, &run)?.unwrap();
+    // This is the driver's final publication boundary, after archive verification.
+    publish(&ctx, &run, deliveries())?;
+    drop(lock);
+    // No notification, no controller, fresh owner read of the same durable run.
+    let view = act(&ctx, &run, json!({"action":"watch"}))?;
+    assert_eq!(view["status"], "delivered");
+    assert_eq!(view["stopped"], true);
+    assert_eq!(view["ready_to_build"], true);
+    assert_eq!(view["tasks"][0]["summary"], "reviewed first");
+    // An accidental second publisher cannot rewrite that already committed wave.
+    assert!(publish(&ctx, &run, deliveries()).is_err());
+    assert_eq!(
+        act(&ctx, &run, json!({"action":"status"}))?["status"],
+        "delivered"
+    );
+    Ok(())
+}
+
+#[test]
+fn crashed_before_host_launch_can_restart_same_run_without_releasing_scope() -> Result<()> {
+    let ctx = context()?;
+    let mut team = running(&ctx)?;
+    team.fork.as_mut().unwrap().stage = Stage::Preparing;
+    let run = ledger::create(&ctx, team)?.run_id;
+    let view = act(&ctx, &run, json!({"action":"status"}))?;
+    assert_eq!(view["next_action"], "restart");
+    assert_eq!(view["stopped"], true);
+    ledger::update(&ctx, &run, |current| {
+        reset_not_started(current)?;
+        assert_eq!(current.run_id, run);
+        assert_eq!(current.progress[0].revision, 2);
+        assert_eq!(current.plan.tasks[0].id, "a");
+        assert!(reset_not_started(current).is_err());
+        Ok(Value::Null)
+    })?;
+    let mut resumed = ledger::load(&ctx, &run)?;
+    assert_eq!(resumed.status(), "running");
+    resumed.fork.as_mut().unwrap().stage = Stage::Active;
+    assert!(reset_not_started(&mut resumed).is_err());
+    Ok(())
+}

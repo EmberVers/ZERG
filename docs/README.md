@@ -76,3 +76,10 @@ pwsh -NoProfile -File tray/Build.ps1 -Test
 ## 许可
 
 ZERG 采用[自定义 MIT-NC 许可](../LICENSE)。你可以在工作和商业项目中使用 ZERG，也可以对用它开发的独立产品和服务收费。禁止出售 ZERG 本身、收费转售 ZERG 的修改版，或收费托管 ZERG 及其修改版。
+
+### 断线、重复交付与分阶段执行
+
+- Foremen 的任务身份是 `run_id / task / revision`，与承载它的对话分开保存。原模块负责人断线后，用原对话、无票据的 `zerg_team(action=claim)` 重取同一轮 assignment。先核对当前工作区的中间成果，不盲写。其他对话无权接管。完全相同的 report 可重试，不能覆盖已记录交付或绕过 revision 检查。
+- 总管的通知是提示，不是状态源。重启和下一次用户输入时从 SQLite 回读未验收的交付；`zerg_team(status/watch)` 仍是权威查询。watch(change) 沿用旧 cursor 可补查错过的变化，返回任务依赖边。所有写者停笔及 receipt 校验仍是验收前提。
+- Forks 完成组内会话、停笔、归档核验后，在控制器仍存活时直接事务提交报告。若控制器在启动 app-server **之前**中断，状态明确显示 `next_action=restart`，主管可调用 `zerg_team(action=restart)`（同 run_id、任务 ID、资源预留，新 revision）。若已启动 app-server 但写入与归档无法确认，仍然保留资源、拒绝取消和重复派工。私有 app-server 中 ephemeral 对话不能被另一进程凭线程 ID 恢复；目前没有可靠的宿主证据可支撑在写到一半时自动续接这种 fork。需要断线后续接原会话的任务请使用可持续存在的 Foremen 会话。
+- 分阶段的计划利用现有 `depends_on`，不新增独立状态源。并行模块在同一轮提交后，明确授权的集成负责人才能集中编译，然后测试依赖编译交付。不要让每个并行模块各自编译。编译和测试的实际指令、产物及写权限应由主管明确给出，不由 ZERG 从任务名称猜测。返工通过 revise 重开故障任务及依赖其结果的后续任务，保留不受影响的已交付分支。前提是所有要返工的执行者已停笔。

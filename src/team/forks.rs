@@ -27,6 +27,10 @@ pub(super) struct State {
 #[derive(Serialize, Deserialize)]
 enum Stage {
     Starting { at_ms: u64 },
+    // The controller holds its OS lock but has not started the app-server.
+    Preparing,
+    // Proven never to have launched an app-server. Same plan can be restarted.
+    NotStarted,
     Active,
     Stopped,
     Unverified,
@@ -41,13 +45,18 @@ impl State {
     }
 
     pub(super) fn stopped(&self) -> bool {
-        matches!(self.stage, Stage::Stopped)
+        matches!(self.stage, Stage::Stopped | Stage::NotStarted)
     }
 
     pub(super) fn annotate(&self, reply: &mut Value) {
         reply["route"] = json!("forks");
         reply["usage_file"] = json!(self.usage_file);
         reply["stopped"] = json!(self.stopped());
+        if matches!(self.stage, Stage::NotStarted) && reply["status"] == "blocked" {
+            reply["next_action"] = json!("restart");
+            reply["notice"] =
+                json!("尚未启动任务，可由原主管 restart，保持原 run_id 与写入预留不变。");
+        }
         if matches!(self.stage, Stage::Unverified) {
             reply["notice"] = json!("未确认全员停笔和归档，保留写入预留，不能取消或验收。");
         }
@@ -121,7 +130,7 @@ pub(crate) fn create(
                 current.fork.as_ref().map(|s| &s.stage),
                 Some(Stage::Starting { .. })
             ) {
-                block(current, true, "无法启动 fork-worker，未开始派工");
+                not_started(current, "无法启动 fork-worker，未开始派工");
             }
             Ok(current.view())
         });
@@ -140,7 +149,7 @@ pub(super) fn recover(ctx: &Context, team: &Team) -> Result<bool> {
     }
     match state.stage {
         Stage::Starting { at_ms } if now_ms().saturating_sub(at_ms) > START_TIMEOUT_MS => {}
-        Stage::Active => {}
+        Stage::Preparing | Stage::Active => {}
         _ => return Ok(false),
     }
     let Some(_lock) = store::lock(ctx, &team.run_id)? else {
@@ -148,13 +157,65 @@ pub(super) fn recover(ctx: &Context, team: &Team) -> Result<bool> {
     };
     ledger::update(ctx, &team.run_id, |current| {
         match current.fork.as_ref().map(|s| &s.stage) {
-            Some(Stage::Starting { .. }) => block(current, true, "后台进程未能接手，未开始派工"),
+            Some(Stage::Starting { .. } | Stage::Preparing) => {
+                not_started(current, "后台进程未能启动任务，可恢复原计划")
+            }
             Some(Stage::Active) => block(current, false, "后台进程已退出，无法确认全员停笔和归档"),
             _ => {}
         }
         Ok(Value::Null)
     })?;
     Ok(true)
+}
+
+// Safe in-place restart only when the previous controller NEVER opened a host.
+// A missing process after real dispatch is not enough proof of writer stop.
+pub(super) fn restart(ctx: &Context, team: &Team) -> Result<Value> {
+    ensure!(team.owner == ctx.session, "仅计划创建者可以执行此操作");
+    ensure!(
+        env::var("SWARM_ALLOW_RUN").as_deref() == Ok("1"),
+        "background execution disabled"
+    );
+    let root = validate_forks(ctx, &team.plan)?;
+    let run_id = &team.run_id;
+    {
+        let _lock = store::lock(ctx, run_id)?.context("fork-worker already active")?;
+        ledger::update(ctx, run_id, |current| {
+            reset_not_started(current)?;
+            Ok(Value::Null)
+        })?;
+    }
+    if Controller::Fork.spawn(ctx, run_id, root).is_err() {
+        ledger::update(ctx, run_id, |current| {
+            if matches!(
+                current.fork.as_ref().map(|s| &s.stage),
+                Some(Stage::Starting { .. })
+            ) {
+                not_started(current, "无法启动 fork-worker，未开始派工");
+            }
+            Ok(Value::Null)
+        })?;
+    }
+    Ok(ledger::load(ctx, run_id)?.view())
+}
+
+fn reset_not_started(team: &mut Team) -> Result<()> {
+    ensure!(!team.terminal(), "计划已结束");
+    let state = team.fork.as_mut().context("非 forks 计划")?;
+    ensure!(
+        matches!(state.stage, Stage::NotStarted),
+        "仅可恢复未派工的原计划；在途写入尚未核实"
+    );
+    ensure!(
+        team.progress.iter().all(|p| p.thread_id.is_none()),
+        "任务已绑定，不能重新派工"
+    );
+    state.stage = Stage::Starting { at_ms: now_ms() };
+    for p in &mut team.progress {
+        p.revision = p.revision.checked_add(1).context("revision overflow")?;
+        p.phase = Phase::Running;
+    }
+    Ok(())
 }
 
 fn confirmed_stop(team: &Team) -> Result<&State> {
@@ -247,6 +308,13 @@ pub(crate) fn rework_prompt(
         "返工交接和本次纠正合计不得超过 {MAX_PROMPT_BYTES} 字节，请精简纠正"
     );
     Ok(prompt)
+}
+
+fn not_started(team: &mut Team, reason: &str) {
+    block(team, true, reason);
+    if let Some(state) = &mut team.fork {
+        state.stage = Stage::NotStarted;
+    }
 }
 
 fn block(team: &mut Team, stopped: bool, reason: &str) {
@@ -356,31 +424,36 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
             matches!(state.stage, Stage::Starting { .. }),
             "fork-worker 已接手或结束"
         );
-        state.stage = Stage::Active;
+        state.stage = Stage::Preparing;
         Ok(Value::Null)
     })?;
 
     let lease = preflight(ctx, &team);
     if let Err(reason) = &lease {
-        block(&mut team, true, reason);
+        not_started(&mut team, reason);
     } else {
         let state = team.fork.as_ref().context("非 forks 计划")?;
-        match fork::run(
+        // Commit the unsafe boundary before opening any app-server. Crashes
+        // before this transaction are safely retryable with the same task IDs.
+        ledger::update(ctx, run_id, |current| {
+            let state = current.fork.as_mut().context("非 forks 计划")?;
+            ensure!(
+                matches!(state.stage, Stage::Preparing),
+                "fork-worker 已变更"
+            );
+            state.stage = Stage::Active;
+            Ok(Value::Null)
+        })?;
+        let result = fork::run(
             ctx,
             &team.plan,
             &team.intent,
             &state.counts,
             &state.usage_file,
-        ) {
-            Ok(deliveries) => {
-                if complete(ctx, &mut team, deliveries).is_err() {
-                    block(
-                        &mut team,
-                        true,
-                        "全员已停笔，交付数量、会话或简报未通过核验",
-                    );
-                }
-            }
+            |deliveries| publish(ctx, run_id, deliveries),
+        );
+        match result {
+            Ok(()) => return Ok(()),
             Err(error) => block(&mut team, false, driver_failure(&error)),
         }
     }
@@ -388,7 +461,10 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
     ledger::update(ctx, run_id, |current| {
         ensure!(
             current.owner == ctx.session
-                && matches!(current.fork.as_ref().map(|s| &s.stage), Some(Stage::Active)),
+                && matches!(
+                    current.fork.as_ref().map(|s| &s.stage),
+                    Some(Stage::Active | Stage::Preparing)
+                ),
             "fork-worker 计划状态已变更"
         );
         current.progress = team.progress;
@@ -396,6 +472,21 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
         Ok(Value::Null)
     })?;
     drop(lease);
+    Ok(())
+}
+
+fn publish(ctx: &Context, run_id: &str, deliveries: Vec<fork::Delivery>) -> Result<()> {
+    ledger::update(ctx, run_id, |current| {
+        ensure!(
+            current.owner == ctx.session
+                && matches!(current.fork.as_ref().map(|s| &s.stage), Some(Stage::Active)),
+            "fork-worker 计划状态已变更"
+        );
+        if complete(ctx, current, deliveries).is_err() {
+            block(current, true, "全员已停笔，交付数量、会话或简报未通过核验");
+        }
+        Ok(Value::Null)
+    })?;
     Ok(())
 }
 

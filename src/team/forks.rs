@@ -22,6 +22,8 @@ pub(super) struct State {
     pub(super) counts: Vec<usize>,
     usage_file: PathBuf,
     stage: Stage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoints: Vec<Option<fork::Checkpoint>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +50,20 @@ impl State {
         matches!(self.stage, Stage::Stopped | Stage::NotStarted)
     }
 
+    pub(super) fn observation(&self, index: usize) -> Option<&fork::Checkpoint> {
+        self.checkpoints.get(index).and_then(Option::as_ref)
+    }
+
+    pub(super) fn fingerprint_observations(&self, hash: &mut sha2::Sha256) {
+        use sha2::Digest;
+        // Only bounded, validated host/task position metadata.
+        if !self.checkpoints.is_empty() {
+            if let Ok(bytes) = serde_json::to_vec(&self.checkpoints) {
+                hash.update(bytes);
+            }
+        }
+    }
+
     pub(super) fn annotate(&self, reply: &mut Value) {
         reply["route"] = json!("forks");
         reply["usage_file"] = json!(self.usage_file);
@@ -58,7 +74,9 @@ impl State {
                 json!("尚未启动任务，可由原主管 restart，保持原 run_id 与写入预留不变。");
         }
         if matches!(self.stage, Stage::Unverified) {
-            reply["notice"] = json!("未确认全员停笔和归档，保留写入预留，不能取消或验收。");
+            reply["notice"] = json!(
+                "未确认全员停笔和归档，保留写入预留，不能取消或验收。observation 仅记录旧宿主的传输进度，不是交付证明。"
+            );
         }
     }
 }
@@ -88,6 +106,7 @@ fn prepare(ctx: &Context, plan: &Plan, intent: &str, counts: &[usize]) -> Result
         counts: counts.to_vec(),
         usage_file: usage_file(ctx, &team.run_id),
         stage: Stage::Starting { at_ms: now_ms() },
+        checkpoints: Vec::new(),
     });
     for job in &mut team.progress {
         job.phase = Phase::Running;
@@ -207,7 +226,7 @@ fn reset_not_started(team: &mut Team) -> Result<()> {
         "仅可恢复未派工的原计划；在途写入尚未核实"
     );
     ensure!(
-        team.progress.iter().all(|p| p.thread_id.is_none()),
+        state.checkpoints.is_empty() && team.progress.iter().all(|p| p.thread_id.is_none()),
         "任务已绑定，不能重新派工"
     );
     state.stage = Stage::Starting { at_ms: now_ms() };
@@ -344,6 +363,18 @@ fn complete(ctx: &Context, team: &mut Team, mut deliveries: Vec<fork::Delivery>)
         deliveries.len() == team.progress.len(),
         "forks 交付数量不符"
     );
+    let state = team.fork.as_ref().context("非 forks 计划")?;
+    if !state.checkpoints.is_empty() {
+        ensure!(
+            state.checkpoints.len() == deliveries.len()
+                && state.checkpoints.iter().zip(&deliveries).all(|(p, d)| {
+                    p.as_ref().is_some_and(|p| {
+                        p.state == fork::CheckpointState::Completed && p.thread_id == d.thread_id
+                    })
+                }),
+            "forks 交付与已观察的任务身份不符"
+        );
+    }
     let mut threads = HashSet::new();
     for (task, d) in team.plan.tasks.iter().zip(&mut deliveries) {
         let id = d.thread_id.as_str();
@@ -412,7 +443,7 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
         env::var("SWARM_ALLOW_RUN").as_deref() == Ok("1"),
         "background execution disabled"
     );
-    let mut team = ledger::load(ctx, run_id)?;
+    let team = ledger::load(ctx, run_id)?;
     ensure!(
         team.owner == ctx.session && team.fork.is_some(),
         "fork-worker 计划或会话不匹配"
@@ -430,48 +461,117 @@ pub(crate) fn worker(ctx: &Context, run_id: &str) -> Result<()> {
 
     let lease = preflight(ctx, &team);
     if let Err(reason) = &lease {
-        not_started(&mut team, reason);
-    } else {
-        let state = team.fork.as_ref().context("非 forks 计划")?;
-        // Commit the unsafe boundary before opening any app-server. Crashes
-        // before this transaction are safely retryable with the same task IDs.
         ledger::update(ctx, run_id, |current| {
-            let state = current.fork.as_mut().context("非 forks 计划")?;
             ensure!(
-                matches!(state.stage, Stage::Preparing),
-                "fork-worker 已变更"
+                current.owner == ctx.session
+                    && matches!(
+                        current.fork.as_ref().map(|s| &s.stage),
+                        Some(Stage::Preparing)
+                    ),
+                "fork-worker 计划状态已变更"
             );
-            state.stage = Stage::Active;
+            not_started(current, reason);
             Ok(Value::Null)
         })?;
-        let result = fork::run(
-            ctx,
-            &team.plan,
-            &team.intent,
-            &state.counts,
-            &state.usage_file,
-            |deliveries| publish(ctx, run_id, deliveries),
-        );
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) => block(&mut team, false, driver_failure(&error)),
-        }
+        return Ok(());
     }
-
+    let state = team.fork.as_ref().context("非 forks 计划")?;
+    // Commit the unsafe boundary before opening any app-server. Crashes
+    // before this transaction are safely retryable with the same task IDs.
     ledger::update(ctx, run_id, |current| {
+        let state = current.fork.as_mut().context("非 forks 计划")?;
         ensure!(
-            current.owner == ctx.session
-                && matches!(
-                    current.fork.as_ref().map(|s| &s.stage),
-                    Some(Stage::Active | Stage::Preparing)
-                ),
-            "fork-worker 计划状态已变更"
+            matches!(state.stage, Stage::Preparing),
+            "fork-worker 已变更"
         );
-        current.progress = team.progress;
-        current.fork = team.fork;
+        state.stage = Stage::Active;
         Ok(Value::Null)
     })?;
+    let result = fork::run(
+        ctx,
+        &team.plan,
+        &team.intent,
+        &state.counts,
+        &state.usage_file,
+        |i, checkpoint| record_checkpoint(ctx, run_id, i, checkpoint),
+        |deliveries| publish(ctx, run_id, deliveries),
+    );
+    if let Err(error) = result {
+        ledger::update(ctx, run_id, |current| {
+            ensure!(
+                current.owner == ctx.session
+                    && matches!(current.fork.as_ref().map(|s| &s.stage), Some(Stage::Active)),
+                "fork-worker 计划状态已变更"
+            );
+            block(current, false, driver_failure(&error));
+            Ok(Value::Null)
+        })?;
+    }
     drop(lease);
+    Ok(())
+}
+
+fn record_checkpoint(
+    ctx: &Context,
+    run_id: &str,
+    index: usize,
+    checkpoint: fork::Checkpoint,
+) -> Result<()> {
+    ledger::update(ctx, run_id, |team| {
+        ensure!(team.owner == ctx.session, "fork checkpoint owner mismatch");
+        let count = team.progress.len();
+        let state = team.fork.as_mut().context("非 forks 计划")?;
+        ensure!(
+            matches!(state.stage, Stage::Active) && index < count,
+            "fork checkpoint mismatch"
+        );
+        let valid_id = |id: &str| {
+            !id.is_empty()
+                && id.len() <= 128
+                && !matches!(id, "." | "..")
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && !id.to_ascii_lowercase().contains(bridge::TICKET_PREFIX)
+                && !id.eq_ignore_ascii_case(&ctx.session)
+        };
+        ensure!(
+            valid_id(&checkpoint.thread_id) && checkpoint.turn_id.as_deref().is_none_or(valid_id),
+            "invalid fork checkpoint identity"
+        );
+        if state.checkpoints.is_empty() {
+            state.checkpoints.resize(count, None);
+        }
+        ensure!(
+            state.checkpoints.len() == count
+                && !state.checkpoints.iter().enumerate().any(|(j, p)| {
+                    j != index
+                        && p.as_ref().is_some_and(|p| {
+                            p.thread_id.eq_ignore_ascii_case(&checkpoint.thread_id)
+                        })
+                }),
+            "duplicate fork checkpoint"
+        );
+        use fork::CheckpointState::*;
+        let old = &state.checkpoints[index];
+        let transition = match (old, checkpoint.state) {
+            (None, Dispatching) => checkpoint.turn_id.is_none(),
+            (Some(p), Bound) => {
+                p.state == Dispatching
+                    && p.thread_id == checkpoint.thread_id
+                    && checkpoint.turn_id.is_some()
+            }
+            (Some(p), Completed | Failed) => {
+                p.state == Bound
+                    && p.thread_id == checkpoint.thread_id
+                    && p.turn_id == checkpoint.turn_id
+            }
+            _ => false,
+        };
+        ensure!(transition, "unexpected fork checkpoint transition");
+        state.checkpoints[index] = Some(checkpoint);
+        Ok(Value::Null)
+    })?;
     Ok(())
 }
 

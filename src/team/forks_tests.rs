@@ -508,3 +508,85 @@ fn crashed_before_host_launch_can_restart_same_run_without_releasing_scope() -> 
     assert!(reset_not_started(&mut resumed).is_err());
     Ok(())
 }
+
+#[test]
+fn mid_wave_controller_death_preserves_observations_without_claiming_delivery() -> Result<()> {
+    use fork::{Checkpoint, CheckpointState::*};
+    let ctx = context()?;
+    let mut team = running(&ctx)?;
+    team.fork.as_mut().unwrap().stage = Stage::Active;
+    let run = ledger::create(&ctx, team)?.run_id;
+    let lock = store::lock(&ctx, &run)?.unwrap();
+    let ids = [id(), id()];
+    let turns = [id(), id()];
+    let observe = |i: usize, state, has_turn: bool| {
+        record_checkpoint(
+            &ctx,
+            &run,
+            i,
+            Checkpoint {
+                thread_id: ids[i].clone(),
+                turn_id: has_turn.then(|| turns[i].clone()),
+                state,
+            },
+        )
+    };
+    observe(0, Dispatching, false)?;
+    observe(1, Dispatching, false)?;
+    observe(0, Bound, true)?;
+    observe(1, Bound, true)?;
+    observe(0, Completed, true)?;
+    let running = act(&ctx, &run, json!({"action":"status"}))?;
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["tasks"][0]["observation"]["state"], "completed");
+    assert_eq!(running["tasks"][0]["status"], "running");
+    assert!(observe(0, Bound, true).is_err());
+    // Controller dies with one acknowledged completion and another in-flight.
+    // The old app-server may have received additional work; don't replay it.
+    drop(lock);
+    let view = act(&ctx, &run, json!({"action":"status"}))?;
+    assert_eq!(view["status"], "blocked");
+    assert_eq!(view["stopped"], false);
+    assert_eq!(view["ready_to_build"], false);
+    assert_eq!(view["tasks"][0]["observation"]["thread_id"], ids[0]);
+    assert_eq!(view["tasks"][0]["observation"]["state"], "completed");
+    assert_eq!(view["tasks"][1]["observation"]["turn_id"], turns[1]);
+    assert_eq!(view["tasks"][1]["observation"]["state"], "bound");
+    for action in ["cancel", "receipt", "restart"] {
+        assert!(act(&ctx, &run, json!({"action":action})).is_err());
+    }
+    assert!(observe(1, Completed, true).is_err());
+    let unrelated = Context {
+        session: id(),
+        ..ctx.clone()
+    };
+    assert!(act(&unrelated, &run, json!({"action":"status"})).is_err());
+    Ok(())
+}
+
+#[test]
+fn checkpoint_identity_has_to_match_final_verified_delivery() -> Result<()> {
+    use fork::{Checkpoint, CheckpointState::*};
+    let ctx = context()?;
+    let mut team = running(&ctx)?;
+    team.fork.as_mut().unwrap().stage = Stage::Active;
+    let reports = deliveries();
+    let turn = id();
+    team.fork.as_mut().unwrap().checkpoints = reports
+        .iter()
+        .map(|d| {
+            Some(Checkpoint {
+                thread_id: d.thread_id.clone(),
+                turn_id: Some(turn.clone()),
+                state: Completed,
+            })
+        })
+        .collect();
+    let mut wrong = deliveries();
+    wrong[0].thread_id = reports[0].thread_id.clone();
+    assert!(complete(&ctx, &mut team, wrong).is_err());
+    assert!(!team.ready());
+    complete(&ctx, &mut team, reports)?;
+    assert!(team.ready());
+    Ok(())
+}

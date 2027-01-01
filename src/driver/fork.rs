@@ -6,7 +6,7 @@ use crate::{
     jobs::{Plan, Task},
 };
 use anyhow::{Context as _, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -27,6 +27,25 @@ pub(crate) struct Delivery {
     pub summary: String,
     pub evidence: String,
     pub blocked: bool,
+}
+
+// These are transport observations, not verified delivery certificates.
+// Keep a stable task index at the caller; never make a host thread the task ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Checkpoint {
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub state: CheckpointState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CheckpointState {
+    Dispatching,
+    Bound,
+    Completed,
+    Failed,
 }
 
 fn parse_delivery(thread: &str, text: &str) -> Result<Delivery> {
@@ -406,13 +425,26 @@ impl Client {
         orders: &[(Option<&str>, Value)],
         model: &str,
         effort: &str,
+        observe: &mut impl FnMut(usize, Checkpoint) -> Result<()>,
     ) -> Result<Vec<Key>> {
         let roots = self.monitor().roots.clone();
         ensure!(orders.len() == roots.len(), "invalid fork wave");
         let until = self.deadline.min(Instant::now() + Duration::from_secs(90));
         let mut pending = HashMap::new();
-        for (index, (_, input)) in orders.iter().enumerate() {
+        for (index, (task, input)) in orders.iter().enumerate() {
             self.check(until)?;
+            // Persist the dispatch intention before sending the request. A
+            // lost reply is uncertain execution, never implicit permission to retry.
+            if task.is_some() {
+                observe(
+                    index,
+                    Checkpoint {
+                        thread_id: roots[index].clone(),
+                        turn_id: None,
+                        state: CheckpointState::Dispatching,
+                    },
+                )?;
+            }
             self.sequence += 1;
             pending.insert(self.sequence, index);
             self.send(json!({"id":self.sequence,"method":"turn/start","params":{
@@ -420,10 +452,11 @@ impl Client {
             }}))?;
         }
         let mut keys = vec![Key::default(); orders.len()];
+        let mut reported = vec![false; orders.len()];
         while !pending.is_empty() {
-            let Some(reply) = self.pump(until)? else {
-                continue;
-            };
+            let reply = self.pump(until)?;
+            self.observe_terminals(orders, &keys, &mut reported, observe)?;
+            let Some(reply) = reply else { continue };
             let index = reply["id"]
                 .as_u64()
                 .and_then(|n| pending.remove(&n))
@@ -445,9 +478,20 @@ impl Client {
                 model,
                 effort,
             )?;
+            if orders[index].0.is_some() {
+                observe(
+                    index,
+                    Checkpoint {
+                        thread_id: key.0.clone(),
+                        turn_id: Some(key.1.clone()),
+                        state: CheckpointState::Bound,
+                    },
+                )?;
+            }
             keys[index] = key;
         }
         loop {
+            self.observe_terminals(orders, &keys, &mut reported, observe)?;
             let monitor = self.monitor();
             if keys.iter().all(|key| monitor.done(key)) && !monitor.trace.active() {
                 ensure!(
@@ -459,6 +503,43 @@ impl Client {
             }
             self.pump(self.deadline)?;
         }
+    }
+
+    fn observe_terminals(
+        &mut self,
+        orders: &[(Option<&str>, Value)],
+        keys: &[Key],
+        reported: &mut [bool],
+        observe: &mut impl FnMut(usize, Checkpoint) -> Result<()>,
+    ) -> Result<()> {
+        for (i, key) in keys.iter().enumerate() {
+            if orders[i].0.is_none() || reported[i] || key.0.is_empty() {
+                continue;
+            }
+            let Some(status) = self
+                .monitor()
+                .turns
+                .get(key)
+                .and_then(|t| t.status.as_deref())
+            else {
+                continue;
+            };
+            let state = if status == "completed" {
+                CheckpointState::Completed
+            } else {
+                CheckpointState::Failed
+            };
+            observe(
+                i,
+                Checkpoint {
+                    thread_id: key.0.clone(),
+                    turn_id: Some(key.1.clone()),
+                    state,
+                },
+            )?;
+            reported[i] = true;
+        }
+        Ok(())
     }
 
     fn archive_one(&mut self, id: &str) -> Result<()> {
@@ -548,6 +629,7 @@ impl Client {
             &[(None, seed_input(&name, intent))],
             model,
             &plan.tasks[0].effort,
+            &mut |_, _| Ok(()),
         )?;
         let monitor = self.monitor();
         ensure!(
@@ -585,6 +667,7 @@ impl Client {
         plan: &Plan,
         intent: &str,
         counts: &[usize],
+        observe: &mut impl FnMut(usize, Checkpoint) -> Result<()>,
     ) -> Result<Vec<Delivery>> {
         self.initialize()?;
         let first = &plan.tasks[0];
@@ -616,7 +699,7 @@ impl Client {
                 })
                 .collect()
         };
-        let keys = self.wave(&orders, &model, &first.effort)?;
+        let keys = self.wave(&orders, &model, &first.effort, observe)?;
         self.verify_and_archive(ctx, plan, counts)?;
         let monitor = self.monitor();
         Ok(keys
@@ -775,6 +858,7 @@ pub(crate) fn run(
     intent: &str,
     counts: &[usize],
     usage_file: &Path,
+    mut observe: impl FnMut(usize, Checkpoint) -> Result<()>,
     publish: impl FnOnce(Vec<Delivery>) -> Result<()>,
 ) -> Result<()> {
     let trace = Trace::new(usage_file)?;
@@ -804,7 +888,7 @@ pub(crate) fn run(
     // group deadline. Drop still closes the dedicated process on every path.
     let deadline = client.deadline;
     client.deadline -= Duration::from_millis((plan.timeout_secs * 100).min(2000));
-    match client.execute_group(ctx, plan, intent, counts) {
+    match client.execute_group(ctx, plan, intent, counts, &mut observe) {
         // The delivery is committed directly while the controller and host
         // are still alive, after all stop/identity/archive checks.
         Ok(deliveries) => publish(deliveries),

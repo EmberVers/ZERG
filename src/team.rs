@@ -171,6 +171,9 @@ impl Team {
                 }
                 if let Some(fork) = &self.fork {
                     row["subagents"] = json!(fork.counts.get(i));
+                    if let Some(observation) = fork.observation(i) {
+                        row["observation"] = json!(observation);
+                    }
                 }
                 if let Phase::Reported {
                     summary, evidence, ..

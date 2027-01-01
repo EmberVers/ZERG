@@ -77,6 +77,9 @@ fn fingerprint(team: &Team, status: &str) -> String {
         hash.update((id.len() as u64).to_le_bytes());
         hash.update(id.as_bytes());
     }
+    if let Some(fork) = &team.fork {
+        fork.fingerprint_observations(&mut hash);
+    }
     format!("{:x}", hash.finalize())[..32].to_owned()
 }
 
